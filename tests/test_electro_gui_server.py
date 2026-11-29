@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -16,6 +17,33 @@ from electro_gui import cli, server as server_module
 from imitation_phys.session_store import SessionStore
 from electro_gui.server import Application, code_changed_since, make_server
 from imitation_phys.synthetic_session import write_synthetic_session_file
+
+
+class FontStartupTests(unittest.TestCase):
+    def test_private_browser_font_index_and_lazy_svg_font_discovery(self):
+        # The real CLI starts a fresh interpreter before imitation_phys imports pyplot.
+        script = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch, call
+from electro_gui.exports import defer_system_fonts, export_svg
+from tempfile import TemporaryDirectory
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    defer_system_fonts(root)
+    assert Path(os.environ['MPLCONFIGDIR']) == root / 'matplotlib/browser'
+    assert 'MPL_IGNORE_SYSTEM_FONTS' not in os.environ
+    from matplotlib import font_manager
+    assert all('mpl-data' in p.fname for p in font_manager.fontManager.ttflist)
+    result = dict(kind='unit', session_id='test', unit={'id': 1}, times=[], rows=[], groups=[],
+                  settings={}, edges=[-1, 1], provenance={})
+    with patch.object(font_manager, 'findSystemFonts', return_value=[]) as discover:
+        assert b'<svg' in export_svg(result)
+        assert b'<svg' in export_svg(result)
+        assert discover.call_args_list == [call(fontext='afm'), call(fontext='ttf')]
+"""
+        env = {k: v for k, v in os.environ.items() if k not in ("MPLCONFIGDIR", "MPL_IGNORE_SYSTEM_FONTS", "MATPLOTLIBRC")}
+        subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=45)
 
 
 class ServerTests(unittest.TestCase):

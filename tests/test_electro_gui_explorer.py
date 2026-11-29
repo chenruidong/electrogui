@@ -5,8 +5,13 @@ from three payloads built by ``electro_gui/explorer.py``.  These tests pin the
 payloads to the v0.1 selection rules in ``analysis.prepare_rows`` and, when node
 is available, pin core.js's PSTH to ``analysis.compute_unit`` on the same rows.
 """
+from concurrent.futures import Future, ThreadPoolExecutor
 import gzip
+import html
+import re
 import http.client
+import hashlib
+import os
 import json
 from pathlib import Path
 import shutil
@@ -15,10 +20,12 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs
 
 import numpy as np
 
 from electro_gui import explorer
+from electro_gui.explorer_cache import ExplorerCache, GzipBody, signature
 from electro_gui.analysis import compute_unit, prepare_rows
 from electro_gui.server import Application, make_server
 from imitation_phys import explorer_core
@@ -543,6 +550,207 @@ class ExplorerServerTests(unittest.TestCase):
         status, _, body = self.request(port, "/classic/")
         self.assertEqual(status, 200)
         self.assertIn(b"/classic/app.js", body)
+
+    def test_warmup_and_navigation_share_an_inflight_open_without_disk(self):
+        self.app.response_cache.enabled = False
+        building, joined = threading.Event(), threading.Event()
+        opens = []
+        original = self.app._explore_loaded
+
+        class TrackedFuture(Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout=5)
+
+        def build(loaded, what, query):
+            if what == "open":
+                opens.append(loaded.session_id)
+                building.set()
+                self.assertTrue(joined.wait(5))
+            return original(loaded, what, query)
+
+        with mock.patch("electro_gui.server.Future", TrackedFuture), \
+                mock.patch.object(self.app, "_explore_loaded", side_effect=build), ThreadPoolExecutor(2) as pool:
+            warm = pool.submit(self.app.warm_default, self.sid)
+            self.assertTrue(building.wait(5))
+            query = parse_qs(f"session={self.sid}&alignment=object_outcome&policy=verified_stable&lo=-3&hi=2.5")
+            view = json.loads(gzip.decompress(self.app.explorer_response("open", query)))
+            warm.result(timeout=5)
+        self.assertEqual(opens, [self.sid])
+        self.assertEqual(view["summary"]["session_id"], self.sid)
+        self.assertFalse(self.app.open_requests)
+        with mock.patch.object(self.app.store, "get", side_effect=AssertionError("unexpected NWB load")):
+            notes = self.app.explorer_response("unit-notes", query)
+        self.assertEqual(notes["units"], {})
+
+    def test_index_inlines_exact_catalog_and_preloads_the_default_open(self):
+        port = self.serve()
+        sid = "a & b/<example>"
+        sessions = [{"id": sid, "path": "/data/</script>"}]
+        with mock.patch.object(self.app.store, "catalog", return_value=sessions):
+            _, _, page = self.request(port, "/")
+            _, _, api = self.request(port, "/api/catalog")
+        page = page.decode()
+        data = re.search(r'<script type="application/json" id="catalog-data">(.*?)</script>', page)[1]
+        self.assertEqual(json.loads(data), json.loads(api))
+        self.assertNotIn("<", data)
+        link = re.search(r'<link rel="preload" as="fetch" crossorigin href="([^"]+)">', page)[1]
+        self.assertEqual(html.unescape(link), "/api/explorer/open?session=a%20%26%20b%2F%3Cexample%3E"
+                         "&alignment=object_outcome&policy=verified_stable&lo=-3&hi=2.5")
+        with mock.patch.object(self.app.store, "catalog", return_value=[]):
+            self.assertNotIn(b'rel="preload"', self.request(port, "/index.html")[2])
+
+    def test_cache_hit_reads_live_unit_notes_without_opening_nwb(self):
+        query = {"session": [self.sid]}
+        self.app.explorer_response("session", query)
+        store = self.app.store
+        folder = Path(self.temp.name) / "notes"
+        folder.mkdir()
+        restarted = Application(SessionStore([], store.session_files, store.cache_dir), unit_notes_dir=folder)
+        self.addCleanup(restarted.close)
+        with mock.patch.object(restarted.store, "get", side_effect=AssertionError("unexpected NWB load")):
+            for value in ("first", "edited"):
+                (folder / f"{self.sid}.json").write_text(json.dumps({"schema": "result-viewer.notebook/1",
+                    "session_id": self.sid, "units": {"1": {"unit_id": 1, "note": value}}}))
+                notes = restarted.explorer_response("unit-notes", query)
+                self.assertEqual(notes["units"]["1"]["note"], value)
+
+    def test_keepalive_reuses_get_connection_and_closes_on_unexpected_body(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.serve(), timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/catalog")
+        conn.getresponse().read()
+        sock = conn.sock
+        self.assertIsNotNone(sock)
+        conn.request("GET", "/api/catalog")
+        conn.getresponse().read()
+        self.assertIs(conn.sock, sock)
+        conn.request("GET", "/api/catalog", body=b"unexpected")
+        rejected = conn.getresponse()
+        self.assertEqual((rejected.status, rejected.getheader("Connection")), (400, "close"))
+        rejected.read()
+        self.assertIsNone(conn.sock)
+
+    def test_open_bundle_matches_endpoints_and_survives_restart(self):
+        port = self.serve()
+        params = f"session={self.sid}&alignment=trial_initiation&unit=2&policy=all_complete&lo=-2&hi=1"
+
+        def get(name):
+            status, _, body = self.request(port, f"/api/explorer/{name}?{params}")
+            self.assertEqual(status, 200, body)
+            return json.loads(body)
+
+        bundle = get("open")
+        for part, endpoint in (("summary", "session"), ("table", "table"), ("raster", "raster")):
+            self.assertEqual(bundle[part], get(endpoint))
+        self.assertEqual(bundle["raster"]["unit"]["id"], 2)
+        original = self.app.store
+        restarted = Application(SessionStore([], original.session_files, original.cache_dir))
+        self.addCleanup(restarted.close)
+        with mock.patch.object(restarted.store, "get", side_effect=AssertionError("unexpected NWB load")):
+            self.assertEqual(json.loads(gzip.decompress(restarted.explorer_response("open", parse_qs(params)))), bundle)
+
+    def test_fresh_tab_and_saved_unit_reuse_one_verified_bundle(self):
+        query = {"session": [self.sid], "alignment": ["object_outcome"], "lo": ["-1"], "hi": ["1"],
+                 "policy": ["all_complete"]}
+        first = self.app.explorer_response("open", query)
+        unit = json.loads(gzip.decompress(first))["raster"]["unit"]["id"]
+        with mock.patch.object(self.app.store, "get", side_effect=AssertionError("unexpected NWB load")):
+            self.assertEqual(first, self.app.explorer_response("open", query))
+            self.assertEqual(first, self.app.explorer_response("open", {**query, "unit": [str(unit)]}))
+
+    def test_unfingerprinted_loader_dependency_prevents_ram_and_disk_reuse(self):
+        loaded = self.app._loaded(self.sid)
+        extra = Path(self.temp.name) / "custom_loader.py"
+        extra.write_text("# external loader dependency")
+        loaded.code_paths.append(extra)
+        query = parse_qs(f"session={self.sid}&alignment=object_outcome&policy=all_complete&lo=-1&hi=1")
+        self.app.explorer_response("open", query)
+        self.assertFalse(self.app.recent_opens)
+        self.assertFalse(self.app.recent_rosters)
+        self.assertFalse(self.app.response_cache.root.exists())
+
+    def test_nwb_and_label_changes_invalidate_explorer_responses(self):
+        store = self.app.store
+        path = Path(store.catalog()[0]["path"])
+        directory = Path(self.temp.name) / "labels"
+        directory.mkdir()
+        self.app.labels_dir = directory
+        query = {"session": [self.sid]}
+        def summary():
+            return json.loads(gzip.decompress(self.app.explorer_response("session", query)))
+
+        first = summary()
+        label = directory / f"{self.sid}_observations.json"
+        with mock.patch.object(store, "get", wraps=store.get) as get:
+            self.assertEqual(summary(), first)
+            get.assert_not_called()
+            label.write_text("{}")
+            summary()
+            self.assertEqual(get.call_count, 1)
+            stamp = label.stat()
+            label.write_text("[]")
+            os.utime(label, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(label.stat().st_size, stamp.st_size)
+            summary()
+            self.assertEqual(get.call_count, 2)
+            other_dir = directory.with_name("other-labels")
+            other_dir.mkdir()
+            self.app.labels_dir = other_dir
+            summary()
+            self.assertEqual(get.call_count, 3)
+            # A replacement with the original size and mtime still has a new inode.
+            other = path.with_suffix(".replacement")
+            shutil.copy2(path, other)
+            before = signature(path)
+            os.replace(other, path)
+            after = signature(path)
+            self.assertEqual(before[2:4], after[2:4])
+            self.assertNotEqual(before[1], after[1])
+            self.assertEqual(summary(), first)
+            self.assertEqual(get.call_count, 4)
+            with path.open("ab") as f:
+                f.write(b"checksum change")
+            self.assertEqual(summary()["source"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(get.call_count, 5)
+
+    def test_cache_rejects_changed_code_corrupt_and_misplaced_entries(self):
+        root = Path(self.temp.name)
+        package = root / "project" / "code"
+        package.mkdir(parents=True)
+        module = package / "transform.py"
+        module.write_text("VERSION = 1")
+        cache = ExplorerCache(root / "cache", [package])
+        source = cache.source(self.app.store, self.sid, None)
+        key = cache.key(source, self.sid, "session", {})
+        other_key = cache.key(source, self.sid, "behavior", {})
+        body = GzipBody.from_json({"value": 42})
+        cache.write(key, "a" * 64, body)
+        self.assertEqual(cache.read(key), body)
+        file = cache.root / key.hex()
+        shutil.copyfile(file, cache.root / other_key.hex())
+        self.assertIsNone(cache.read(other_key))
+        file.write_bytes(file.read_bytes()[:-1])
+        self.assertIsNone(cache.read(key))
+        module.write_text("VERSION = 2")
+        with self.assertRaisesRegex(ValueError, "code changed"):
+            cache.check_code()
+        restarted = ExplorerCache(root / "cache", [package])
+        self.assertNotEqual(restarted.key(source, self.sid, "session", {}), key)
+
+    def test_cache_enforces_lru_and_skips_oversized_entries(self):
+        cache = self.app.response_cache
+        keys = [bytes([n]) * 32 for n in range(4)]
+        cache.limit = 2 * 8192
+        body = os.urandom(7900)
+        for key in keys[:2]:
+            cache.write(key, "0" * 64, body)
+        os.utime(cache.root / keys[1].hex(), (1, 1))
+        self.assertEqual(cache.read(keys[0]), body)
+        cache.write(keys[2], "0" * 64, body)
+        cache.write(keys[3], "0" * 64, body * 3)
+        self.assertEqual([cache.read(k) is not None for k in keys], [True, False, True, False])
+        self.assertLessEqual(sum(p.stat().st_size for p in cache.root.iterdir()), cache.limit)
 
     def test_lan_mode_requires_token(self):
         with self.assertRaises(ValueError):

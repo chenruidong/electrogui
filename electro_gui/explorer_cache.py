@@ -1,0 +1,161 @@
+"""Disposable gzip representations of verified explorer reads.
+
+A hit checks the catalogued NWB's full stat signature and dependencies without
+opening an HDF5 session. A miss follows the normal verified SessionStore path.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from imitation_phys.derived_cache import runtime_versions
+from imitation_phys.events import resolve_imitation_repo
+
+
+def signature(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=64)
+def label_digest(path, stamp):
+    with path.open("rb") as stream:
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    if signature(path) != stamp:
+        raise ValueError("Labels changed while opening the session.")
+    return hasher.hexdigest()
+
+
+def digest(data):
+    return hashlib.sha256(data).digest()
+
+
+def encoded(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+
+def code_files(packages):
+    roots = list(packages)
+    try:
+        roots.append(resolve_imitation_repo() / "imitation_utils")
+    except FileNotFoundError:
+        pass  # The loader records a notice when the classifier is unavailable.
+    return {p: signature(p) for root in roots for p in root.rglob("*.py")}
+
+
+class ExplorerCache:
+    limit = 64 * 1024 * 1024
+    max_entries = 512
+    raster_parameters = ("alignment", "unit", "policy", "lo", "hi")
+    parameters = {
+        "open": raster_parameters, "raster": raster_parameters, "session": (),
+        "table": ("alignment",), "events": ("event",), "behavior": (), "spiketrain": ("unit",),
+    }
+
+    def __init__(self, cache_dir, packages):
+        self.packages = tuple(packages)
+        self.code = code_files(self.packages)
+        fingerprint = [(str(p), hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(self.code)]
+        if self.code != code_files(self.packages):
+            raise ValueError("Explorer code changed during startup. Restart the server.")
+        self.schema = digest(encoded([1, fingerprint, runtime_versions()])).hex()
+        parent = Path(cache_dir).resolve()
+        self.root = parent / "explorer_cache"
+        self.enabled = not self.root.is_relative_to(self.packages[0].parent) and not self.root.is_symlink()
+
+    def check_code(self):
+        if self.code != code_files(self.packages):
+            raise ValueError("Explorer code changed. Restart the server before loading results.")
+
+    @staticmethod
+    def source(store, sid, labels_dir):
+        path = next((Path(x["path"]) for x in store.catalog() if x["id"] == sid), None)
+        if path is None:
+            raise KeyError(f"unknown session {sid}")
+        labels = []
+        if labels_dir is not None:
+            directory = Path(labels_dir).resolve()
+            labels.append(str(directory))
+            if directory.is_dir():
+                labels.append(signature(directory))
+                for p in sorted(directory.iterdir()):
+                    if p.suffix == ".json" and p.is_file():
+                        stamp = signature(p)
+                        labels.append((p.name, stamp, label_digest(p, stamp)))
+        return str(path), signature(path), labels
+
+    def key(self, source, sid, name, query):
+        args = [query.get(k, [None])[0] for k in self.parameters[name]]
+        return digest(encoded([self.schema, source, sid, name, args]))
+
+    def read(self, key):
+        if not self.enabled or self.root.is_symlink():
+            return None
+        path = self.root / key.hex()
+        try:
+            if path.is_symlink() or path.stat().st_size > self.limit:
+                return None
+            record = path.read_bytes()
+            # Check the body, its verified source SHA and its binding to this
+            # request together, including when a file is copied to a wrong key.
+            if len(record) < 65 or digest(key + record[32:]) != record[:32]:
+                return None
+            os.utime(path, None)
+            return record[64:]
+        except OSError:
+            return None
+
+    def write(self, key, sha256, body):
+        if not self.enabled or self.root.is_symlink() or len(body) + 64 > self.limit:
+            return
+        source = bytes.fromhex(sha256)
+        if len(source) != 32:
+            raise ValueError("Missing verified NWB SHA256")
+        record = source + body
+        record = digest(key + record) + record
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            with (self.root / ".lock").open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                destination = self.root / key.hex()
+                entries = sorted(((p.stat(), p) for p in self.root.iterdir() if re.fullmatch(r"[0-9a-f]{64}|\.writing-[\w-]+", p.name)),
+                                 key=lambda item: item[0].st_mtime_ns)
+                # Reserve space for the temporary file as well as existing files.
+                # Small files consume at least one filesystem allocation unit.
+                block = os.statvfs(self.root).f_frsize or 4096
+                reserve = (len(record) + block - 1) // block * block
+                if reserve > self.limit:
+                    return
+                size = sum(max(st.st_blocks * 512, st.st_size) for st, _ in entries)
+                for i, (st, path) in enumerate(entries):
+                    if size + reserve <= self.limit and len(entries) - i < self.max_entries:
+                        break
+                    path.unlink()
+                    size -= max(st.st_blocks * 512, st.st_size)
+                with NamedTemporaryFile(dir=self.root, prefix=".writing-", delete=False) as tmp:
+                    try:
+                        tmp.write(record)
+                        tmp.flush()
+                        os.replace(tmp.name, destination)
+                    finally:
+                        Path(tmp.name).unlink(missing_ok=True)
+        except OSError:
+            pass  # Read-only, full or disconnected cache: the computed response is still valid.
+
+
+class GzipBody(bytes):
+    """A complete, already compressed HTTP representation."""
+    reusable = True
+
+    @classmethod
+    def from_json(cls, value):
+        return cls(gzip.compress(encoded(value), compresslevel=2, mtime=0))
