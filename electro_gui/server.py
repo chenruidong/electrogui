@@ -11,10 +11,12 @@ the app: start it with ``TAILNET_ACCESS_LOG=off`` (the 8778 preview in ``.claude
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import OrderedDict
+from functools import lru_cache
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import html
 import gzip
 import hmac
 import json
@@ -27,11 +29,13 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import imitation_phys
 from imitation_phys import explorer_core
+from imitation_phys.derived_cache import SourceChangedError
 from imitation_phys.session_store import SessionStore
 
 from . import __version__
@@ -44,12 +48,21 @@ from .preview import preview
 from .result_viewer import ResultViewerFinder
 from .unit_notes import read_unit_notes
 from . import explorer
+from .explorer_cache import ExplorerCache, GzipBody, signature
+
+
+def default_open_params(sid):
+    # Same URL and parameter order as a fresh browser's first raster request.
+    return {"session": sid, "alignment": "object_outcome", "policy": "verified_stable", "lo": "-3", "hi": "2.5"}
 
 
 class Application:
     def __init__(self, store: SessionStore, findings_dir: str | Path | None = None, config_dirs=(),
-                 result_viewer=None, unit_notes_dir=None):
+                 result_viewer=None, unit_notes_dir=None, labels_dir=None):
         self.store = store
+        self.labels_dir = getattr(store, "labels_dir", labels_dir)
+        self.response_cache = ExplorerCache(store.cache_dir, _PACKAGES.values())
+        self.loaded_sources = {}
         self.findings = FindingStore(findings_dir) if findings_dir is not None else None
         self.config_dirs = [Path(d).expanduser().absolute() for d in config_dirs or ()]
         self.result_viewer = result_viewer if result_viewer is not None else ResultViewerFinder()
@@ -58,6 +71,10 @@ class Application:
         self.preview_jobs = OrderedDict()
         self.lock = threading.RLock()
         self.store_lock = threading.RLock()
+        self.session_locks = WeakValueDictionary()
+        self.open_requests = {}
+        self.recent_opens = OrderedDict()
+        self.recent_rosters = OrderedDict()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-compute")
         self.preview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-preview")
 
@@ -111,9 +128,10 @@ class Application:
         with self.lock:
             job = self.jobs[job_id]
             job.update(status="running", message="Loading and verifying the assembled NWB; the first load reads its complete fingerprint.")
-        self.store_lock.acquire()
+        guard = self._session_lock(request["session_id"])
+        guard.acquire()
         try:
-            loaded = self.store.get(request["session_id"])
+            loaded = self._loaded(request["session_id"])
             if request["action"] == "load":
                 result = loaded.metadata()
             elif request["action"] == "stable_selection":
@@ -176,16 +194,17 @@ class Application:
             with self.lock:
                 job.update(status="error", message="Computation stopped.", error=f"{type(exc).__name__}: {exc}")
         finally:
-            self.store_lock.release()
+            guard.release()
 
     def _run_preview(self, job_id, request):
         start = time.monotonic()
         with self.lock:
             job = self.preview_jobs[job_id]
             job.update(status="running", message="Preparing selection support; no spikes, counts, fits, or tests are computed.")
-        self.store_lock.acquire()
+        guard = self._session_lock(request["session_id"])
+        guard.acquire()
         try:
-            loaded = self.store.get(request["session_id"])
+            loaded = self._loaded(request["session_id"])
             result = preview(loaded, request)
             result.setdefault("provenance", {}).update(source_identity=loaded.session.source_identity(), source_path=str(loaded.session.path))
             with self.lock:
@@ -194,66 +213,235 @@ class Application:
             with self.lock:
                 job.update(status="error", message="Preview stopped.", error=f"{type(exc).__name__}: {exc}")
         finally:
-            self.store_lock.release()
+            guard.release()
+
+    def _session_lock(self, sid):
+        # A LoadedSession owns mutable spike/stability/analysis memo tables.
+        # Independent sessions need only share the lock for SessionStore's LRU.
+        if not isinstance(sid, str):
+            raise ValueError("Select a session before computing.")
+        with self.lock:
+            guard = self.session_locks.get(sid)
+            if guard is None:
+                self.session_locks[sid] = guard = threading.RLock()
+            return guard
+
+    def _loaded(self, sid, source=None):
+        """Get the mutable pipeline session and bind it to the catalog and labels."""
+        source = source or self.response_cache.source(self.store, sid, self.labels_dir)
+        with self.store_lock:
+            if self.loaded_sources.get(sid) != source:
+                self.store._loaded.pop(sid, None)
+            loaded = self.store.get(sid)
+            if self.response_cache.source(self.store, sid, self.labels_dir) != source:
+                self.store._loaded.pop(sid, None)
+                raise ValueError("Session source or labels changed during load. Reopen the session.")
+            self.loaded_sources[sid] = source
+            return loaded
+
+    def warm_default(self, sid):
+        self.explorer_response("open", {k: [v] for k, v in default_open_params(sid).items()})
+        static = _PACKAGES["electro_gui"] / "static"
+        for name in ("explorer.css", "core.js", "stats.js", "explorer.js"):
+            path = static / name
+            static_body(path, signature(path), True)
+
+    def explorer_response(self, what, query):
+        """Cached HTTP representation. Hits never acquire the mutable session-store lock."""
+        cache = self.response_cache
+        if what not in cache.parameters and what != "unit-notes":
+            return self.explore(what, query)
+        sid = query.get("session", [None])[0]
+        if sid is None:
+            raise ValueError("Missing query parameter 'session'.")
+        source = cache.source(self.store, sid, self.labels_dir)
+
+        def validate():
+            cache.check_code()
+            if source != cache.source(self.store, sid, self.labels_dir):
+                raise ValueError("Session source or labels changed. Reopen the session.")
+
+        if what != "open":
+            return self._explorer_body(what, query, sid, source, validate)
+        # Share the actual result of an in-flight open, even on a read-only
+        # cache or when the compressed view exceeds the disk budget.
+        key = cache.key(source, sid, what, query)
+        with self.lock:
+            body = self.recent_opens.get(key)
+            if body is not None:
+                self.recent_opens.move_to_end(key)
+            else:
+                pending = self.open_requests.get(key)
+                if pending is None:
+                    self.open_requests[key] = future = Future()
+        if body is not None:
+            validate()
+            return body
+        if pending is not None:
+            body = pending.result()
+            validate()
+            return body
+        try:
+            body = self._explorer_body(what, query, sid, source, validate)
+            if body.reusable and len(body) <= 8 * 1024 * 1024:
+                with self.lock:
+                    self.recent_opens[key] = body
+                    while len(self.recent_opens) > 2:
+                        self.recent_opens.popitem(last=False)
+            future.set_result(body)
+            return body
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                self.open_requests.pop(key, None)
+
+    def _explorer_body(self, what, query, sid, source, validate):
+        cache = self.response_cache
+        summary_key = cache.key(source, sid, "session", {})
+        if what == "unit-notes":
+            # The notebook can change independently of the NWB. Only its
+            # verified roster is reusable, including on a read-only cache.
+            with self.lock:
+                roster = self.recent_rosters.get(summary_key)
+            if roster is None:
+                summary = cache.read(summary_key)
+                if summary is None:
+                    return self.explore(what, query)
+                roster = json.loads(gzip.decompress(summary))["units"]
+                self._remember_roster(summary_key, roster)
+            notes = read_unit_notes(self.unit_notes_dir, sid, roster)
+            validate()
+            return notes
+        if what == "open":
+            # A fresh tab and a saved URL containing its resolved unit share
+            # one large bundle. Only the small session summary is read twice.
+            summary = cache.read(summary_key)
+            if summary is not None:
+                summary = json.loads(gzip.decompress(summary))
+                query = self._open_query(summary, query)
+                self._remember_roster(summary_key, summary["units"])
+        key = cache.key(source, sid, what, query)
+        body = cache.read(key)
+        if body is not None:
+            validate()
+            return GzipBody(body)
+
+        with self._session_lock(sid):
+            cache.check_code()
+            loaded = self._loaded(sid, source)
+            if what == "open":
+                query = self._open_query(explorer.session_summary(loaded), query)
+                key = cache.key(source, sid, what, query)
+            # Another client may have finished the same request while we waited.
+            body = cache.read(key)
+            if body is not None:
+                validate()
+                return GzipBody(body)
+            result = self._explore_loaded(loaded, what, query)
+            sha256 = loaded.session.source_identity()["sha256"]
+            body = GzipBody.from_json(result)
+            validate()
+            # Future loaders may use extra preparation modules. Both RAM and
+            # disk reuse require every declared dependency in the fingerprint.
+            if any(Path(p).resolve() not in cache.code for p in getattr(loaded, "code_paths", ())):
+                body.reusable = False
+                return body
+            if what in ("open", "session"):
+                summary = result["summary"] if what == "open" else result
+                self._remember_roster(summary_key, summary["units"])
+            if what == "open" and cache.read(summary_key) is None:
+                cache.write(summary_key, sha256, GzipBody.from_json(result["summary"]))
+            cache.write(key, sha256, body)
+            return body
+
+    def _remember_roster(self, key, units):
+        with self.lock:
+            self.recent_rosters[key] = units
+            self.recent_rosters.move_to_end(key)
+            while len(self.recent_rosters) > 2:
+                self.recent_rosters.popitem(last=False)
+
+    @staticmethod
+    def _open_query(summary, query):
+        alignment = query.get("alignment", ["object_outcome"])[0]
+        if alignment not in {a["key"] for a in summary["alignments"]}:
+            alignment = "object_outcome"
+        unit = query.get("unit", [None])[0]
+        if unit not in {str(u["id"]) for u in summary["units"]}:
+            # A hint only. The browser still applies its saved unit filters.
+            first = next((u for u in summary["units"] if str(u["quality"]).lower() in ("sua", "mua")),
+                         summary["units"][0])
+            unit = str(first["id"])
+        return {**query, "alignment": [alignment], "unit": [unit]}
 
     def explore(self, what, query):
-        """Synchronous explorer reads; the session must load first (a ``load`` job)."""
+        sid = query.get("session", [None])[0]
+        if sid is None:
+            raise ValueError("Missing query parameter 'session'.")
+        with self._session_lock(sid):
+            return self._explore_loaded(self._loaded(sid), what, query)
+
+    def _explore_loaded(self, loaded, what, query):
         def one(name, default=None):
             value = query.get(name, [default])[0]
             if value is None:
                 raise ValueError(f"Missing query parameter {name!r}.")
             return value
-        with self.store_lock:
-            loaded = self.store.get(one("session"))
-            if what == "session":
-                return explorer.session_summary(loaded)
-            if what == "unit-notes":
-                return read_unit_notes(self.unit_notes_dir, loaded.session_id, loaded.units)
-            if what == "table":
-                return explorer.alignment_table(loaded, one("alignment"))
-            if what == "raster":
-                try:
-                    unit = int(one("unit"))
-                except ValueError:
-                    raise ValueError("unit must be an integer ID") from None
-                policy = one("policy", "verified_stable")
-                if policy not in ("verified_stable", "all_complete"):
-                    raise ValueError("policy must be verified_stable or all_complete")
-                return explorer.unit_raster(loaded, one("alignment"), unit, policy, one("lo"), one("hi"))
-            if what == "spiketrain":
-                try:
-                    unit = int(one("unit"))
-                except ValueError:
-                    raise ValueError("unit must be an integer ID") from None
-                return explorer.spike_train(loaded, unit)
-            if what == "events":
-                return explorer.event_times(loaded, one("event"))
-            if what == "behavior":
-                return explorer.behavior_timeline(loaded)
-            if what == "popspans":
-                try:
-                    ids = [int(x) for x in one("units").split(",") if x.strip()]
-                except ValueError:
-                    raise ValueError("units must be comma-separated integer IDs") from None
-                policy = one("policy", "verified_stable")
-                if policy not in ("verified_stable", "all_complete"):
-                    raise ValueError("policy must be verified_stable or all_complete")
-                return explorer_core.population_spans(loaded, one("alignment"), ids, policy)
-            if what == "stability":
-                return explorer.stability_masks(loaded)
-            if what == "stable_roster":
-                from imitation_phys.explorer_core import select_stable_population
-                return select_stable_population(loaded)
+        if what == "open":
+            summary = explorer.session_summary(loaded)
+            return {"summary": summary, "table": explorer.alignment_table(loaded, one("alignment")),
+                    "raster": self._explore_loaded(loaded, "raster", query)}
+        if what == "session":
+            return explorer.session_summary(loaded)
+        if what == "unit-notes":
+            return read_unit_notes(self.unit_notes_dir, loaded.session_id, loaded.units)
+        if what == "table":
+            return explorer.alignment_table(loaded, one("alignment"))
+        if what == "raster":
+            try:
+                unit = int(one("unit"))
+            except ValueError:
+                raise ValueError("unit must be an integer ID") from None
+            policy = one("policy", "verified_stable")
+            if policy not in ("verified_stable", "all_complete"):
+                raise ValueError("policy must be verified_stable or all_complete")
+            return explorer.unit_raster(loaded, one("alignment"), unit, policy, one("lo"), one("hi"))
+        if what == "spiketrain":
+            try:
+                unit = int(one("unit"))
+            except ValueError:
+                raise ValueError("unit must be an integer ID") from None
+            return explorer.spike_train(loaded, unit)
+        if what == "events":
+            return explorer.event_times(loaded, one("event"))
+        if what == "behavior":
+            return explorer.behavior_timeline(loaded)
+        if what == "popspans":
+            try:
+                ids = [int(x) for x in one("units").split(",") if x.strip()]
+            except ValueError:
+                raise ValueError("units must be comma-separated integer IDs") from None
+            policy = one("policy", "verified_stable")
+            if policy not in ("verified_stable", "all_complete"):
+                raise ValueError("policy must be verified_stable or all_complete")
+            return explorer_core.population_spans(loaded, one("alignment"), ids, policy)
+        if what == "stability":
+            return explorer.stability_masks(loaded)
+        if what == "stable_roster":
+            from imitation_phys.explorer_core import select_stable_population
+            return select_stable_population(loaded)
         raise KeyError("Unknown explorer endpoint")
 
     def population_fit(self, request):
-        with self.store_lock:
-            loaded = self.store.get(request.get("session_id"))
+        with self._session_lock(request.get("session_id")):
+            loaded = self._loaded(request.get("session_id"))
             return explorer.population_fit(loaded, request)
 
     def population_probe(self, request):
-        with self.store_lock:
-            loaded = self.store.get(request.get("session_id"))
+        with self._session_lock(request.get("session_id")):
+            loaded = self._loaded(request.get("session_id"))
             return explorer.population_probe(loaded, request)
 
     def _findings(self):
@@ -455,6 +643,16 @@ class _AccessLog(AccessLog):
         return "api.jobs.export" if name == "api.jobs.poll" and urlsplit(path).path.endswith("/export") else name
 
 
+@lru_cache(maxsize=32)
+def static_body(path, source_stat, compress):
+    data = path.read_bytes()
+    if signature(path) != source_stat:
+        raise ValueError("Static asset changed during read; reload the page.")
+    if compress and len(data) > 1400:
+        return GzipBody(gzip.compress(data, compresslevel=2, mtime=0))
+    return data
+
+
 def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=None, tailnet_origin=None):
     """Serve on ``host``.  Any non-loopback host requires ``token``.
 
@@ -486,17 +684,48 @@ def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=No
         tailnet_host = origin.netloc
     static = Path(__file__).resolve().parent / "static"
 
+    def catalog():
+        sessions = application.store.catalog()
+        return {"version": __version__, "sessions": sessions,
+                "default_session": sessions[0]["id"] if sessions else None}
+
+    def index_page(path):
+        cat = catalog()
+        target = cat["default_session"]
+        preload = ""
+        if target:
+            params = urlencode(default_open_params(target), quote_via=quote, safe="!'()*")
+            href = html.escape("/api/explorer/open?" + params)
+            preload = f'<link rel="preload" as="fetch" crossorigin href="{href}">'
+        data = json.dumps(cat, separators=(",", ":")).replace("<", r"\u003c")
+        # Insert JSON last. Data containing a template marker remains inert.
+        return (path.read_text(encoding="utf-8").replace("<!--preload-view-->", preload)
+                .replace("<!--catalog-->", f'<script type="application/json" id="catalog-data">{data}</script>').encode())
+
     class Handler(BaseHTTPRequestHandler):
-        _set_cookie = False
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        timeout = 30
+
+        def handle_one_request(self):
+            self._set_cookie = False
+            super().handle_one_request()
 
         def _send(self, body, status=200, content_type="application/json; charset=utf-8", filename=None):
             if isinstance(body, (dict, list)):
                 body = json.dumps(body, allow_nan=False, separators=(",", ":")).encode()
-            gzipped = (len(body) > 1400 and content_type.startswith(_COMPRESSIBLE)
-                       and "gzip" in self.headers.get("Accept-Encoding", ""))
-            if gzipped:
-                body = gzip.compress(body, compresslevel=5)
+            if isinstance(body, GzipBody):
+                gzipped = "gzip" in self.headers.get("Accept-Encoding", "")
+                if not gzipped:
+                    body = gzip.decompress(body)
+            else:
+                gzipped = (len(body) > 1400 and content_type.startswith(_COMPRESSIBLE)
+                           and "gzip" in self.headers.get("Accept-Encoding", ""))
+                if gzipped:
+                    body = gzip.compress(body, compresslevel=5)
             self.send_response(status)
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             if gzipped:
@@ -572,19 +801,21 @@ def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=No
             return (urlsplit("http://" + self.headers.get("Host", "")).hostname or "").lower() in LOOPBACK
 
         def do_GET(self):
+            if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+                self.close_connection = True
+                self._send({"error": "GET requests cannot include a body."}, 400)
+                return
             if not self._local_request():
                 return
             url = urlsplit(self.path)
             try:
                 if url.path == "/api/catalog":
-                    sessions = application.store.catalog()
-                    self._send({"version": __version__, "sessions": sessions,
-                                "default_session": sessions[0]["id"] if sessions else None})
+                    self._send(catalog())
                 elif url.path == "/api/health":
                     self._send({"version": __version__, "boot": BOOT_ID, "started": STARTED, "pid": os.getpid(),
                                 "code_changed": code_changed_since()})
                 elif url.path.startswith("/api/explorer/"):
-                    self._send(application.explore(url.path.rsplit("/", 1)[1], parse_qs(url.query)))
+                    self._send(application.explorer_response(url.path.rsplit("/", 1)[1], parse_qs(url.query)))
                 elif url.path == "/api/findings":
                     self._send(application.list_findings())
                 elif url.path.startswith("/api/findings/"):
@@ -635,13 +866,21 @@ def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=No
                     path = (static / relative).resolve()
                     if not path.is_relative_to(static.resolve()) or not path.is_file():
                         raise KeyError("Unknown file")
-                    self._send(path.read_bytes(), content_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+                    if path == static / "index.html":
+                        self._send(index_page(path), content_type="text/html; charset=utf-8")
+                        return
+                    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                    compress = mime.startswith(_COMPRESSIBLE) and "gzip" in self.headers.get("Accept-Encoding", "")
+                    self._send(static_body(path, signature(path), compress), content_type=mime)
             except KeyError as exc:
                 self._send({"error": str(exc)}, 404)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, SourceChangedError) as exc:
                 self._send({"error": str(exc)}, 400)
 
         def do_POST(self):
+            # POST can be rejected before its body is read. Only GETs reuse
+            # a connection, so unread bytes never become the next request.
+            self.close_connection = True
             if not self._local_request():
                 return
             try:
@@ -654,7 +893,10 @@ def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=No
                     return
                 if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                     raise ValueError("JSON request required.")
-                length = int(self.headers.get("Content-Length", "0"))
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                    raise ValueError("A single Content-Length is required.")
+                length = int(lengths[0])
                 # Population fits carry row IDs; a new finding carries its figure as a PNG.
                 limit = 12 * 1048576 if route == "/api/findings" else 8 * 1048576 if route.startswith("/api/explorer/pop") else 262144
                 if not 0 < length <= limit:

@@ -6,14 +6,20 @@
   <meta name="description" content="electro_gui — raster and PSTH explorer for assembled NWB sessions">
   <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#101217" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>electro · raster explorer</title>
+  <!--preload-view-->
   <link rel="icon" type="image/svg+xml" href="/icons/electro.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
   <link rel="manifest" href="/site.webmanifest">
   <meta name="apple-mobile-web-app-title" content="electro">
   <link rel="stylesheet" href="/explorer.css">
+  <!--catalog-->
+  <script defer src="/core.js"></script>
+  <script defer src="/stats.js"></script>
+  <script defer src="/explorer.js"></script>
 </head>
 <body>
 <div class="app" id="app">
@@ -194,8 +200,5 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 </div>
 <script type="application/json" id="figure-state">{}</script>
-<script src="/core.js"></script>
-<script src="/stats.js"></script>
-<script src="/explorer.js"></script>
 </body>
 </html>

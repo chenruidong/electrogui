@@ -4,6 +4,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+from pathlib import Path
+import os
+import sys
+import threading
 
 
 def export_json(result):
@@ -77,7 +81,48 @@ def _annotation_columns(result):
     }
 
 
+_system_fonts_pending = False
+_font_lock = threading.Lock()
+
+
+def defer_system_fonts(cache_dir):
+    """The browser uses its own fonts. Load Matplotlib's system faces on first SVG export."""
+    global _system_fonts_pending
+    if ("matplotlib.font_manager" in sys.modules or "MPL_IGNORE_SYSTEM_FONTS" in os.environ
+            or "MPLCONFIGDIR" in os.environ or "MATPLOTLIBRC" in os.environ
+            or Path("matplotlibrc").is_file()):
+        return
+    normal = cache_dir / "matplotlib"
+    if (normal / "matplotlibrc").exists() or any(normal.glob("fontlist-*.json")):
+        return
+    # Keep the bundled-only index private; other Matplotlib users may expect
+    # an index that includes every installed font.
+    os.environ["MPLCONFIGDIR"] = str(normal / "browser")
+    os.environ["MPL_IGNORE_SYSTEM_FONTS"] = "1"
+    try:
+        from matplotlib import font_manager
+        _system_fonts_pending = True
+    finally:
+        os.environ.pop("MPL_IGNORE_SYSTEM_FONTS", None)
+
+
+def _load_system_fonts():
+    global _system_fonts_pending
+    with _font_lock:
+        if _system_fonts_pending:
+            from matplotlib.font_manager import findSystemFonts, fontManager
+            for extension in ("afm", "ttf"):
+                for path in findSystemFonts(fontext=extension):
+                    try:
+                        fontManager.addfont(path)
+                    except Exception:
+                        # FontManager skips unreadable or unsupported system faces during discovery.
+                        continue
+            _system_fonts_pending = False
+
+
 def export_svg(result, axes=(0, 1)):
+    _load_system_fonts()
     # Object API avoids pyplot's process-global mutable figure registry.
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_svg import FigureCanvasSVG

@@ -250,6 +250,7 @@
   }
   const query = obj => Object.entries(obj).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
   function once(key, factory) {
+    key = D.sessionToken + '|' + key;
     if (!D.inflight.has(key)) D.inflight.set(key, factory().finally(() => D.inflight.delete(key)));
     return D.inflight.get(key);
   }
@@ -259,10 +260,18 @@
   }
   function rasterCovers(r) { return r && r.lo <= S.win[0] - PAD + 1e-9 && r.hi >= S.win[1] + PAD - 1e-9; }
 
-  async function ensureData() {
+  function rememberRaster(raw) {
+    const [lo, hi] = raw.window;
+    raw.spikesT = raw.spikes.map(a => Float64Array.from(a));
+    delete raw.spikes;
+    D.rasters.set(`${raw.unit.id}|${raw.alignment}|${raw.policy}`, {lo, hi, data: raw});
+    if (D.rasters.size > 8) D.rasters.delete(D.rasters.keys().next().value);
+  }
+
+  async function ensureData(opening = false) {
     if (!D.summary || S.unit === null) return;
     const sid = D.summary.session_id, token = D.sessionToken;
-    const jobs = [];
+    const jobs = [], timeline = [];
     const align = S.align;
     if (!D.tables.has(align)) {
       jobs.push(once(`t|${align}`, async () => {
@@ -294,14 +303,11 @@
       jobs.push(once(`r|${key}|${lo}|${hi}`, async () => {
         const raw = await getJSON(`/api/explorer/raster?${query({session: sid, alignment: align, unit, policy, lo, hi})}`);
         if (token !== D.sessionToken) return;
-        raw.spikesT = raw.spikes.map(a => Float64Array.from(a));
-        delete raw.spikes;
-        D.rasters.set(key, {lo, hi, data: raw});
-        if (D.rasters.size > 8) D.rasters.delete(D.rasters.keys().next().value);
+        rememberRaster(raw);
       }));
     }
     if (S.mode === 'raster' && S.bt && !D.behavior && !D.behaviorError) {
-      jobs.push(once('behavior', async () => {
+      timeline.push(once('behavior', async () => {
         try {
           const raw = await getJSON(`/api/explorer/behavior?${query({session: sid})}`);
           if (token === D.sessionToken) D.behavior = C.prepareBehavior(raw);
@@ -313,7 +319,7 @@
     }
     if (S.mode === 'raster' && S.bt && !D.trains.has(S.unit) && !D.trainErrors.has(S.unit)) {
       const unit = S.unit;
-      jobs.push(once(`s|${unit}`, async () => {
+      timeline.push(once(`s|${unit}`, async () => {
         try {
           const raw = await getJSON(`/api/explorer/spiketrain?${query({session: sid, unit})}`);
           if (token !== D.sessionToken) return;
@@ -331,12 +337,22 @@
         if (token === D.sessionToken) D.events.set(e, C.indexEvents(raw));
       }));
     }
-    if (!jobs.length) return;
-    schedule();
-    const results = await Promise.allSettled(jobs);
-    const failed = results.find(r => r.status === 'rejected');
-    if (failed) toast(failed.reason.message, true);
-    if (token === D.sessionToken) { renderStructure(); schedule(); }
+    async function ready(requests, timelineOnly = false) {
+      if (timelineOnly && !requests.length) return;
+      const results = await Promise.allSettled(requests);
+      if (token !== D.sessionToken) return;
+      const failed = results.find(r => r.status === 'rejected');
+      if (failed) toast(failed.reason.message, true);
+      if (timelineOnly && !yokeWanted()) {
+        renderBehavior();
+        fitRaster();
+      } else {
+        renderStructure();
+        if (opening && !timelineOnly) renderNow();
+        else schedule();
+      }
+    }
+    await Promise.all([ready(jobs), ready(timeline, true)]);
   }
 
   async function selectSession(sid) {
@@ -350,36 +366,50 @@
     D.probes.clear(); D.probeErrors.clear(); D.probeShown = null;
     D.behavior = null; D.behaviorError = null; D.btC = null; D.btLayout = null; D.trains.clear(); D.trainErrors.clear();
     $('sessionSelect').value = sid;
-    showLoading(`Opening ${shortSession(sid)}`, '');
+    const opening = `Opening ${shortSession(sid)}`, started = Date.now();
+    showLoading(opening, '');
+    const clock = setInterval(() => {
+      if (token === D.sessionToken && !D.summary)
+        showLoading(opening, `${Math.floor((Date.now() - started) / 1000)} s`, 'Loading and verifying the assembled session');
+    }, 1000);
     try {
-      const job = await getJSON('/api/jobs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'load', session_id: sid})});
-      const t0 = Date.now();
-      for (;;) {
-        const j = await getJSON(`/api/jobs/${job.id}`);
-        if (token !== D.sessionToken) return;
-        if (j.status === 'error') throw new Error(j.error || 'Session load failed');
-        if (j.status === 'done') break;
-        // The server's phase message stays available as the card's tooltip; the card itself shows the clock.
-        showLoading(`Opening ${shortSession(sid)}`, `${Math.round((Date.now() - t0) / 1000)} s`, j.message);
-        await sleep(700);
+      const [lo, hi] = fetchWindow();
+      const view = S.mode === 'raster' && (S.unit !== null || (!S.unitNoted && S.unitStep === 'all' &&
+        !S.unitArea.length && S.unitQ.join(',') === 'sua,mua'));
+      const args = {session: sid, alignment: S.align, policy: S.policy, lo, hi};
+      if (S.unit !== null) args.unit = S.unit;
+      let result;
+      if (view) {
+        try { result = await getJSON(`/api/explorer/open?${query(args)}`, {credentials: 'same-origin'}); }
+        catch (e) {
+          // The picker must still open when a particular raster is unavailable.
+          if (token !== D.sessionToken) return;
+        }
       }
-      const summary = await getJSON(`/api/explorer/session?${query({session: sid})}`);
+      const summary = result ? result.summary : await getJSON(`/api/explorer/session?${query({session: sid})}`);
       if (token !== D.sessionToken) return;
+      if (result) {
+        D.tables.set(result.table.alignment, C.prepareTable(result.table));
+        rememberRaster(result.raster);
+      }
       D.summary = summary;
       D.units = summary.units.map(u => ({...u, rate: u.n_spikes / Math.max(1, summary.duration_s)}));
       D.unitMap = new Map(D.units.map(u => [u.id, u]));
       fitStateToSession(summary);
-      refreshUnitNotes();
+      if (S.unitNoted) refreshUnitNotes();
       D.fatal = null;
       for (const n of summary.notices || []) toast(n);
       saveState();
-      renderHeader();
-      await ensureData();
+      await ensureData(true);
+      // Match the live Result Viewer notebook after drawing the plots.
+      if (!S.unitNoted) requestAnimationFrame(() => {
+        if (token === D.sessionToken) refreshUnitNotes();
+      });
     } catch (e) {
       if (token !== D.sessionToken) return;
       D.fatal = e.message;
       showEmpty('Could not open this session', esc(e.message));
-    }
+    } finally { clearInterval(clock); }
   }
 
   // Make S drawable with this session: a neuron, unit, alignment or marker event it does not have is dropped or
@@ -565,11 +595,13 @@
           let d = tickPaths.get(g) || '';
           if (S.tick === 'dot') {
             const r = f(Math.min(1.5, Math.max(0.55, rowH * 0.42)));
+            const dot = ` ${f(yc)}a${r} ${r} 0 1 0 ${f(2 * r)} 0a${r} ${r} 0 1 0 ${f(-2 * r)} 0`;
             for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++)
-              d += `M${f(X(spikes[s]) - r)} ${f(yc)}a${r} ${r} 0 1 0 ${f(2 * r)} 0a${r} ${r} 0 1 0 ${f(-2 * r)} 0`;
+              d += `M${f(X(spikes[s]) - r)}${dot}`;
           } else {
+            const tick = ` ${f(yc - tickH / 2)}v${f(tickH)}`;
             for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++)
-              d += `M${f(X(spikes[s]))} ${f(yc - tickH / 2)}v${f(tickH)}`;
+              d += `M${f(X(spikes[s]))}${tick}`;
           }
           tickPaths.set(g, d);
           for (const m of markers) {
@@ -939,13 +971,17 @@
 
   // -------------------------------------------------------------- render
   // requestAnimationFrame coalesces slider drags; the timer covers hidden tabs, where frames never fire.
-  let pending = false;
+  let renderFrame = 0, renderTimer = 0;
+  function renderNow() {
+    cancelAnimationFrame(renderFrame);
+    clearTimeout(renderTimer);
+    renderFrame = 0;
+    render();
+  }
   function schedule() {
-    if (pending) return;
-    pending = true;
-    const run = () => { if (!pending) return; pending = false; render(); };
-    requestAnimationFrame(run);
-    setTimeout(run, 80);
+    if (renderFrame) return;
+    renderFrame = requestAnimationFrame(renderNow);
+    renderTimer = setTimeout(renderNow, 80);
   }
   function changed({data = false, structure = false} = {}) {
     saveState();
@@ -990,6 +1026,8 @@
   const psthHeight = (narrow = false) => Math.round(S.psthH * (narrow ? 170 / 205 : 1));
   const panelRows = L => (L ? new Set(L.panels.map(p => p.rTop)).size : 1) || 1;
   function fitRaster() {
+    // The timeline's loading message has a different height from its figure.
+    if (S.bt && !D.behavior && !D.behaviorError) return;
     if (!fitsWindow() || S.mode !== 'raster' || !D.layout || $('figure').classList.contains('stale')) { D.fitPasses = 0; D.fitPrev = null; return; }
     const bottom = $('behavior').getBoundingClientRect().bottom + scrollY;
     const excess = bottom - (innerHeight - 14);
@@ -1169,9 +1207,8 @@
   function renderStructure() {
     const T = D.tables.get(S.align);
     if (T) {
-      $('colorBy').innerHTML = fieldOptions(T, {none: 'none', grouping: true});
-      $('styleBy').innerHTML = fieldOptions(T, {none: 'none', grouping: true});
-      $('panelBy').innerHTML = fieldOptions(T, {none: 'none', grouping: true});
+      const grouping = fieldOptions(T, {none: 'none', grouping: true});
+      for (const id of ['colorBy', 'styleBy', 'panelBy']) $(id).innerHTML = grouping;
       $('sortBy').innerHTML = fieldOptions(T, {none: '', sortExtras: true});
       $('heatSort').innerHTML = [...Array(nComp()).keys()].map(k => `<option value="loading:${k}">⇅ ${esc(compName(k))} loading</option>`).join('') +
         '<option value="peak">⇅ peak time</option><option value="rate">⇅ mean rate</option><option value="channel">⇅ peak channel</option><option value="area">⇅ area, then channel</option><option value="id">⇅ unit ID</option>';
@@ -1960,7 +1997,7 @@
     $('empty').hidden = true;   // the previous view's empty card is not this finding's
     stopPlay(); hideTip();
     S = sanitize(state);
-    if (!D.summary || D.summary.session_id !== S.session) { saveState(); await selectSession(S.session); renderStructure(); }
+    if (!D.summary || D.summary.session_id !== S.session) { saveState(); await selectSession(S.session); }
     else { fitStateToSession(D.summary); afterBigChange(); }
     schedule();
     return true;
@@ -2050,7 +2087,7 @@
   async function applyView(v) {
     const sessionChanged = v.state.session && v.state.session !== S.session;
     S = sanitize(clone(v.state));
-    if (sessionChanged) { saveState(); await selectSession(S.session); renderStructure(); }
+    if (sessionChanged) { saveState(); await selectSession(S.session); }
     else afterBigChange();
   }
   function afterBigChange() {
@@ -2216,7 +2253,7 @@
       `<div class="row"><span>Theme</span><div class="seg" id="themeSeg">${['auto', 'light', 'dark'].map(t => `<button type="button" data-theme="${t}" class="${theme === t ? 'on' : ''}">${t}</button>`).join('')}</div></div>` +
       `</div></div>`;
     openPop($('menuBtn'), html);
-    if ($('menuSession')) $('menuSession').addEventListener('change', e => { closePop(); selectSession(e.target.value).then(renderStructure); });
+    if ($('menuSession')) $('menuSession').addEventListener('change', e => { closePop(); selectSession(e.target.value); });
     serverHealth().then(h => {
       const el = document.getElementById('restartInfo');
       if (!el || !h) return;
@@ -4024,7 +4061,7 @@
   }
 
   function bindControls() {
-    $('sessionSelect').addEventListener('change', e => selectSession(e.target.value).then(renderStructure));
+    $('sessionSelect').addEventListener('change', e => selectSession(e.target.value));
     $('prevUnit').addEventListener('click', () => stepUnit(-1));
     $('nextUnit').addEventListener('click', () => stepUnit(1));
     $('unitBtn').addEventListener('click', () => D.units.length && openUnitPicker());
@@ -4318,7 +4355,7 @@
       S.rasterH = clamp(rasterHeight() + (evt.key === 'ArrowDown' ? 10 : -10), RASTER_MIN, RASTER_MAX); S.rasterFit = false; changed();
     });
     // Collapsing the timeline or a wrapping header changes what has to fit.
-    if (window.ResizeObserver) new ResizeObserver(() => { if (fitsWindow() && S.mode === 'raster') schedule(); }).observe($('behavior'));
+    if (window.ResizeObserver) new ResizeObserver(() => { if (!renderFrame && fitsWindow() && S.mode === 'raster') fitRaster(); }).observe($('behavior'));
     // Empty is auto; a positive number fixes the PSTH's top (S.ylock has always been null or that number).
     $('ymax').addEventListener('change', e => {
       const raw = e.target.value.trim(), v = Number(raw);
@@ -4354,7 +4391,12 @@
     $('sheetHandle').addEventListener('touchend', e => { if (sheetY !== null && e.changedTouches[0].clientY - sheetY > 30) closeSheet(); sheetY = null; });
     bindFigure();
     bindBehavior();
-    new ResizeObserver(() => schedule()).observe($('stage'));
+    let stageWidth;
+    new ResizeObserver(([entry]) => {
+      const width = entry.contentRect.width;
+      if (stageWidth !== undefined && width !== stageWidth) schedule();
+      stageWidth = width;
+    }).observe($('stage'));
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   }
   function closeSheet() { $('controls').classList.remove('open'); document.querySelectorAll('#bottomTabs button').forEach(x => x.classList.remove('on')); }
@@ -4364,7 +4406,7 @@
     const dark = pref === 'dark' || (pref === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     if (D.model) { renderQuickFilters(D.model); renderMarkers(); }
-    schedule();
+    if (D.summary) schedule();
   }
 
   let toastTimer = 0;
@@ -4387,17 +4429,18 @@
     if (location.search.includes('token=')) history.replaceState(null, '', location.pathname + location.hash);
     applyTheme();
     loadState();
+    const inline = $('catalog-data');
+    const catalog = inline ? JSON.parse(inline.textContent) : getJSON('/api/catalog');
     bindControls();
     syncControls();
     try {
-      const cat = await getJSON('/api/catalog');
+      const cat = await catalog;
       D.catalog = cat.sessions;
       $('sessionSelect').innerHTML = D.catalog.map(s => `<option value="${esc(s.id)}" title="${esc(s.id)}">${esc(shortSession(s.id))}</option>`).join('') || '<option>No sessions</option>';
       if (await openFindingLink()) return;
       const sid = D.catalog.some(s => s.id === S.session) ? S.session : cat.default_session;
       if (!sid) { showEmpty('No assembled sessions found', 'Mount the results drive (for example /Volumes/T7) or start electro_gui with --session-file.'); return; }
       await selectSession(sid);
-      renderStructure();
     } catch (e) {
       showEmpty('Cannot reach electro_gui', esc(e.message));
     }
@@ -4416,7 +4459,7 @@
       if (JSON.stringify(next) === JSON.stringify(S)) return;
       const sessionChanged = next.session !== S.session;
       S = next;
-      if (sessionChanged) selectSession(S.session).then(renderStructure); else afterBigChange();
+      if (sessionChanged) selectSession(S.session); else afterBigChange();
     } catch (e) { /* ignore foreign hashes */ }
   });
   start();

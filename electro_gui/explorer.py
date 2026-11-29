@@ -57,16 +57,29 @@ def _finite(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
+def _event_index(loaded):
+    """Index source rows once. Preserve their order for ties in event timelines."""
+    cache = explorer_cache(loaded)
+    if "event_index" not in cache:
+        complete = {t["id"] for t in loaded.trials if t.get("complete") is True}
+        counts = Counter()
+        by_event, outcomes = {}, []
+        for row in loaded.rows:
+            name = row.get("event")
+            by_event.setdefault(name, []).append(row)
+            if name in OUTCOMES:
+                outcomes.append(row)
+            if is_candidate(row, complete):
+                counts[name] += 1
+        for name, members in UNION_ALIGNMENTS.items():
+            counts[name] = sum(counts[k] for k in members)
+        cache["event_index"] = by_event, outcomes, dict(counts)
+    return cache["event_index"]
+
+
 def alignment_counts(loaded: Any) -> dict[str, int]:
     """Candidate rows per alignment, including the four-outcome union."""
-    cache = explorer_cache(loaded)
-    if "counts" not in cache:
-        complete = {t["id"] for t in loaded.trials if t.get("complete") is True}
-        counts = Counter(r["event"] for r in loaded.rows if is_candidate(r, complete))
-        for name, members in UNION_ALIGNMENTS.items():
-            counts[name] = sum(counts.get(k, 0) for k in members)
-        cache["counts"] = dict(counts)
-    return cache["counts"]
+    return _event_index(loaded)[2]
 
 
 def _column(key: str, values: list, info: Mapping[str, Any], anchors: list[float]) -> dict | None:
@@ -206,11 +219,12 @@ def event_times(loaded: Any, event: str) -> dict:
     """All valid occurrences of one recorded event (or the outcome union)."""
     cache = explorer_cache(loaded).setdefault("events", {})
     if event not in cache:
-        known = {r.get("event") for r in loaded.rows} - HIDDEN_EVENTS
+        by_event, outcomes, _ = _event_index(loaded)
+        known = by_event.keys() - HIDDEN_EVENTS
         if event not in UNION_ALIGNMENTS and event not in known:
             raise KeyError(f"Unknown event: {event}")
-        names = UNION_ALIGNMENTS.get(event, {event})
-        rows = [r for r in loaded.rows if r.get("event") in names and r.get("trial") is not None and _finite(r.get("t"))
+        source = (r for r in outcomes if r["event"] in UNION_ALIGNMENTS[event]) if event in UNION_ALIGNMENTS else by_event[event]
+        rows = [r for r in source if r.get("trial") is not None and _finite(r.get("t"))
                 and r.get("within_ephys_recording", True) is not False and r.get("within_sync_fit_window", True) is not False]
         rows.sort(key=lambda r: float(r["t"]))
         cache[event] = {"event": event, "n": len(rows), "trial": [int(r["trial"]) for r in rows],
@@ -238,12 +252,13 @@ def behavior_timeline(loaded: Any) -> dict:
                 and r.get("within_ephys_recording", True) is not False and r.get("within_sync_fit_window", True) is not False)
 
     onsets: dict = {}
-    for r in loaded.rows:
-        if r.get("event") == "object_visible_onset" and valid(r):
+    by_event, outcomes, _ = _event_index(loaded)
+    for r in by_event.get("object_visible_onset", ()):
+        if valid(r):
             key = (int(r["trial"]), str(r["object_uid"]))
             onsets[key] = min(float(r["t"]), onsets.get(key, math.inf))
     objects, seen = [], set()
-    for r in sorted((r for r in loaded.rows if r.get("event") in OUTCOMES and valid(r)), key=lambda r: (float(r["t"]), int(r["row_id"]))):
+    for r in sorted((r for r in outcomes if valid(r)), key=lambda r: (float(r["t"]), int(r["row_id"]))):
         key = (int(r["trial"]), str(r["object_uid"]))
         if key in seen:
             continue
@@ -274,12 +289,15 @@ def behavior_timeline(loaded: Any) -> dict:
 
 def session_summary(loaded: Any) -> dict:
     """What the explorer needs to populate its pickers."""
-    counts = alignment_counts(loaded)
-    meta = loaded.metadata()
-    return {"session_id": loaded.session_id, "source": meta["source"], "duration_s": meta["duration_s"],
-            "counts": meta["counts"], "notices": meta.get("notices", []), "units": meta["units"],
-            "alignments": [{"key": a, "n": int(counts.get(a, 0))} for a in loaded.alignments],
-            "events": sorted({r.get("event") for r in loaded.rows if r.get("event")} - HIDDEN_EVENTS)}
+    cache = explorer_cache(loaded)
+    if "summary" not in cache:
+        by_event, _, counts = _event_index(loaded)
+        meta = loaded.metadata()
+        cache["summary"] = {"session_id": loaded.session_id, "source": meta["source"], "duration_s": meta["duration_s"],
+                            "counts": meta["counts"], "notices": meta.get("notices", []), "units": meta["units"],
+                            "alignments": [{"key": a, "n": int(counts.get(a, 0))} for a in loaded.alignments],
+                            "events": sorted(name for name in by_event if name and name not in HIDDEN_EVENTS)}
+    return cache["summary"]
 
 
 # --------------------------------------------------------------------------- #
