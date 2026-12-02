@@ -1,0 +1,7 @@
+{
+  "about": "Checkouts besides this one whose code the electro_gui server runs. The update-apps skill restarts the server's LaunchAgent when their matching files change after it started (the server refuses to load results from then on: ExplorerCache.check_code). tests/test_update_apps_watch.py keeps this equal to what the server watches.",
+  "also_runs": [
+    {"repo": "../analysis_imitation", "paths": ["imitation_phys/*.py"]},
+    {"repo": ["../imitation_master", "../mworks/imitation"], "paths": ["imitation_utils/*.py"]}
+  ]
+}
