@@ -5,11 +5,17 @@ Once a watched Python file changes after startup, the server refuses to load res
 `ExplorerCache.check_code`).  The nightly update-apps run restarts the server's LaunchAgent
 for such a change only in the checkouts this file declares, so it must cover what
 `explorer_cache.code_files` watches outside this repository, and nothing it does not.
+
+update-apps reads the declaration in the app's main checkout and resolves it from there, so
+this test does too, and maps each watched file to its own repository's main checkout: it
+gives the same answer from a linked worktree of either repository.
 """
 import fnmatch
 import json
 import os
+import subprocess
 import unittest
+from functools import lru_cache
 from pathlib import Path
 
 from electro_gui import server
@@ -18,28 +24,40 @@ from electro_gui.explorer_cache import code_files
 REPO = Path(__file__).resolve().parents[1]
 
 
+@lru_cache(maxsize=None)
+def checkout_of(directory):
+    """(main checkout, this checkout) of the git repository holding `directory`, or (None, None)."""
+    def ask(*args):
+        done = subprocess.run(["git", "-C", str(directory), "rev-parse", *args], capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+    top, common = ask("--show-toplevel"), ask("--path-format=absolute", "--git-common-dir")
+    if not top or not common:
+        return None, None
+    return Path(os.path.realpath(Path(common).parent)), Path(os.path.realpath(top))
+
+
+MAIN = checkout_of(REPO)[0] or REPO
+
+
 def declared():
-    """(checkout, patterns) per entry, resolved as update-apps does: the first candidate present wins."""
+    """(checkout, patterns, candidates) per entry, resolved as update-apps does: from the main
+    checkout, the first candidate present wins."""
     rows = json.loads((REPO / ".update-apps.json").read_text())["also_runs"]
     out = []
     for row in rows:
         candidates = [row["repo"]] if isinstance(row["repo"], str) else row["repo"]
-        found = [Path(os.path.realpath(REPO / c)) for c in candidates if (REPO / c).is_dir()]
+        found = [Path(os.path.realpath(MAIN / c)) for c in candidates if (MAIN / c).is_dir()]
         out.append((found[0] if found else None, row["paths"], candidates))
     return out
 
 
 def covered(path, entries):
-    for checkout, patterns, _ in entries:
-        if checkout is None:
-            continue
-        try:
-            relative = Path(os.path.realpath(path)).relative_to(checkout).as_posix()
-        except ValueError:
-            continue
-        if any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns):
-            return True
-    return False
+    main, top = checkout_of(Path(path).resolve().parent)
+    if main is None:
+        return False
+    relative = Path(os.path.realpath(path)).relative_to(top).as_posix()
+    return any(checkout == main and any(fnmatch.fnmatchcase(relative, p) for p in patterns)
+               for checkout, patterns, _ in entries)
 
 
 class UpdateAppsWatch(unittest.TestCase):
@@ -64,7 +82,7 @@ class UpdateAppsWatch(unittest.TestCase):
 
     def test_analysis_imitation_is_found_where_it_is_declared(self):
         checkout = declared()[0][0]
-        self.assertIsNotNone(checkout, "../analysis_imitation (README: Install) is not beside this checkout")
+        self.assertIsNotNone(checkout, "../analysis_imitation (README: Install) is not beside %s" % MAIN)
 
 
 if __name__ == "__main__":
