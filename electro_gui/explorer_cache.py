@@ -64,7 +64,14 @@ def task_code():
     except Exception:
         return set(root.rglob("*.py"))
     files = (getattr(module, "__file__", None) for module in list(sys.modules.values()))
-    return {path for path in (Path(f).resolve() for f in files if f) if path.is_relative_to(root)}
+    return {path for path in (_within(f, root) for f in files if isinstance(f, str)) if path is not None}
+
+
+@lru_cache(maxsize=None)
+def _within(file, root):
+    """`file` resolved if it lies under `root`, else None; remembered, since every request asks."""
+    path = Path(file).resolve()
+    return path if path.is_relative_to(root) else None
 
 
 def code_files(packages):
@@ -93,8 +100,12 @@ class ExplorerCache:
         self.enabled = not self.root.is_relative_to(self.packages[0].parent) and not self.root.is_symlink()
 
     def check_code(self):
-        if self.code != code_files(self.packages):
-            raise ValueError("Explorer code changed. Restart the server before loading results.")
+        current = code_files(self.packages)
+        if current != self.code:
+            changed = sorted(p for p in current.keys() | self.code.keys() if current.get(p) != self.code.get(p))
+            names = ", ".join("/".join(p.parts[-2:]) for p in changed[:3]) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "")
+            raise ValueError(f"Explorer code changed ({names}). Restart the server (⋯ menu, Restart server) "
+                             "before loading results.")
 
     @staticmethod
     def source(store, sid, labels_dir):

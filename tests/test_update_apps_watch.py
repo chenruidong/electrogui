@@ -1,7 +1,7 @@
 """`.update-apps.json` names every other checkout whose code the server watches.
 
 Once a watched Python file changes after startup, the server refuses to load results
-("Explorer code changed. Restart the server before loading results.";
+("Explorer code changed (...). Restart the server ...";
 `ExplorerCache.check_code`).  The nightly update-apps run restarts the server's LaunchAgent
 for such a change only in the checkouts this file declares, so it must cover what
 `explorer_cache.code_files` watches outside this repository, and each entry must match some

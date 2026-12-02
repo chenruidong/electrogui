@@ -69,7 +69,7 @@ class TaskCodeWatch(unittest.TestCase):
     def test_task_code_imported_after_startup_refuses(self):
         cache = self.cache()
         importlib.import_module("imitation_utils.globus_watch")
-        with self.assertRaisesRegex(ValueError, "code changed"):
+        with self.assertRaisesRegex(ValueError, r"code changed \(imitation_utils/globus_watch\.py\)"):
             cache.check_code()
 
     def test_whole_package_is_watched_when_the_classifier_does_not_import(self):
