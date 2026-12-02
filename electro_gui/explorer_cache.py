@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -43,13 +44,39 @@ def encoded(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
-def code_files(packages):
-    roots = list(packages)
+def task_code():
+    """The task repository's files this process runs.
+
+    The explorer runs only the trial-strategy classifier from `imitation_utils`, so
+    this imports it as `LoadedSession` does and takes every module then loaded from
+    that package: the classifier and its own imports, not unrelated task scripts.
+    A module imported from there later joins the set, so a new caller cannot run
+    task code missing from the fingerprint.  If the classifier does not import,
+    the whole package is watched.
+    """
     try:
-        roots.append(resolve_imitation_repo() / "imitation_utils")
+        root = (resolve_imitation_repo() / "imitation_utils").resolve()
     except FileNotFoundError:
-        pass  # The loader records a notice when the classifier is unavailable.
-    return {p: signature(p) for root in roots for p in root.rglob("*.py")}
+        return set()  # The loader records a notice when the classifier is unavailable.
+    try:
+        from imitation_phys.decoding import load_trial_intention_classifier
+        load_trial_intention_classifier()
+    except Exception:
+        return set(root.rglob("*.py"))
+    files = (getattr(module, "__file__", None) for module in list(sys.modules.values()))
+    return {path for path in (_within(f, root) for f in files if isinstance(f, str)) if path is not None}
+
+
+@lru_cache(maxsize=None)
+def _within(file, root):
+    """`file` resolved if it lies under `root`, else None; remembered, since every request asks."""
+    path = Path(file).resolve()
+    return path if path.is_relative_to(root) else None
+
+
+def code_files(packages):
+    files = {p for root in packages for p in Path(root).rglob("*.py")} | task_code()
+    return {p: signature(p) for p in files}
 
 
 class ExplorerCache:
@@ -73,8 +100,12 @@ class ExplorerCache:
         self.enabled = not self.root.is_relative_to(self.packages[0].parent) and not self.root.is_symlink()
 
     def check_code(self):
-        if self.code != code_files(self.packages):
-            raise ValueError("Explorer code changed. Restart the server before loading results.")
+        current = code_files(self.packages)
+        if current != self.code:
+            changed = sorted(p for p in current.keys() | self.code.keys() if current.get(p) != self.code.get(p))
+            names = ", ".join("/".join(p.parts[-2:]) for p in changed[:3]) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "")
+            raise ValueError(f"Explorer code changed ({names}). Restart the server (⋯ menu, Restart server) "
+                             "before loading results.")
 
     @staticmethod
     def source(store, sid, labels_dir):

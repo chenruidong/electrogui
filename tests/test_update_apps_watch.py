@@ -1,10 +1,12 @@
 """`.update-apps.json` names every other checkout whose code the server watches.
 
 Once a watched Python file changes after startup, the server refuses to load results
-("Explorer code changed. Restart the server before loading results.";
+("Explorer code changed (...). Restart the server ...";
 `ExplorerCache.check_code`).  The nightly update-apps run restarts the server's LaunchAgent
 for such a change only in the checkouts this file declares, so it must cover what
-`explorer_cache.code_files` watches outside this repository, and nothing it does not.
+`explorer_cache.code_files` watches outside this repository, and each entry must match some
+of it.  The task-repository entry covers all of `imitation_utils` while the server watches only
+the modules it imports: an extra night-time restart is harmless, a missed one is not.
 
 update-apps reads the declaration in the app's main checkout and resolves it from there, so
 this test does too, and maps each watched file to its own repository's main checkout: it

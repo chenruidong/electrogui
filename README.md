@@ -54,11 +54,12 @@ Python environment as the interactive launcher. No release-directory copy is
 needed. Update the clean checkout through the checked Git workflow, then restart
 its LaunchAgent and verify its existing HTTPS URL. Python changes need a restart;
 static assets are read from the checkout on each request. The server also refuses
-to load results once Python code of analysis_imitation's `imitation_phys` or the
-task repository's `imitation_utils` changes after it started; `.update-apps.json`
-names those checkouts, so the nightly update-apps run restarts it for them too
-(`tests/test_update_apps_watch.py` keeps the list equal to what the server
-watches). See the manual's tailnet section for the owner-login and explicit
+to load results once Python code of analysis_imitation's `imitation_phys`, or the
+task repository's `imitation_utils` code it runs (the trial-strategy classifier
+and its imports, not unrelated task scripts), changes after it started;
+`.update-apps.json` names those checkouts, so the nightly update-apps run restarts
+it for them too (`tests/test_update_apps_watch.py` checks that the list covers what
+the server watches). See the manual's tailnet section for the owner-login and explicit
 private-origin access modes.
 
 ## Tests
