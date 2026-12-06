@@ -99,6 +99,16 @@
   // ----------------------------------------------------------------- table
   const levelKey = v => (v === null || v === undefined ? MISSING : String(v));
 
+  // Server tables are session snapshots. Decode optional columns and indexes only
+  // when a filter, group, marker or picker actually uses them.
+  function lazy(object, name, build) {
+    Object.defineProperty(object, name, {enumerable: true, configurable: true, get() {
+      const value = build();
+      Object.defineProperty(object, name, {value, enumerable: true, writable: true, configurable: true});
+      return value;
+    }});
+  }
+
   /** Decode the server's columnar table into typed arrays plus lookup maps. */
   function prepareTable(json) {
     const n = json.n;
@@ -107,19 +117,30 @@
         timing: c.timing, description: c.description, relative: !!c.relative};
       if (c.kind === 'cat') {
         col.levels = c.levels;
-        col.codes = Int32Array.from(c.codes);
+        lazy(col, 'codes', () => new Int32Array(c.codes));
         const order = LEVEL_ORDER[c.key];
         col.levelOrder = c.levels.map((_, i) => i);
         if (order) col.levelOrder.sort((a, b) => rank(order, c.levels[a]) - rank(order, c.levels[b]));
         else if (c.levels.length === 2 && c.levels[0] === false) col.levelOrder = [1, 0];   // yes before no
       } else {
-        col.data = Float64Array.from(c.data, v => (v === null ? NaN : v));
-        const distinct = new Set();
-        for (const v of col.data) { if (!Number.isNaN(v)) { distinct.add(v); if (distinct.size > 12) break; } }
-        col.discrete = distinct.size <= 12 && [...distinct].every(Number.isInteger);
-        if (col.discrete) col.values = [...distinct].sort((a, b) => a - b);
+        lazy(col, 'data', () => {
+          const data = new Float64Array(n);
+          for (let i = 0; i < n; i++) data[i] = c.data[i] === null ? NaN : c.data[i];
+          return data;
+        });
+        lazy(col, 'values', () => {
+          const distinct = new Set();
+          for (const v of c.data) {
+            if (v === null || Number.isNaN(v)) continue;
+            if (!Number.isInteger(v)) return undefined;
+            distinct.add(v);
+            if (distinct.size > 12) return undefined;
+          }
+          return [...distinct].sort((a, b) => a - b);
+        });
+        lazy(col, 'discrete', () => !!col.values);
       }
-      col.counts = countLevels(col, n);
+      lazy(col, 'counts', () => countLevels(col, n));
       return col;
     });
     const byKey = new Map(columns.map(c => [c.key, c]));
@@ -131,6 +152,16 @@
 
   function countLevels(col, n) {
     const counts = new Map();
+    if (col.kind === 'cat') {
+      const bins = new Uint32Array(col.levels.length + 1), codes = col.codes;
+      for (let i = 0; i < codes.length; i++) bins[codes[i] + 1]++;
+      bins.forEach((count, j) => {
+        if (!count) return;
+        const key = levelKey(j ? col.levels[j - 1] : null);
+        counts.set(key, (counts.get(key) || 0) + count);
+      });
+      return counts;
+    }
     for (let i = 0; i < n; i++) {
       const k = levelKey(rawValue(col, i));
       counts.set(k, (counts.get(k) || 0) + 1);
@@ -162,23 +193,41 @@
 
   // --------------------------------------------------------------- filters
   /** filters: [{k, v:[levelKeys]}] (include) or [{k, r:[min|null, max|null]}] (inclusive range). */
+  const predicateMasks = new WeakMap();
   function filterMask(table, filters) {
-    const mask = new Uint8Array(table.n).fill(1);
+    let mask;
     for (const f of filters || []) {
       const col = table.byKey.get(f.k);
-      if (!col) continue;                       // unknown in this alignment: ignored and reported by the UI
-      if (f.v) {
-        const allowed = new Set(f.v);
-        for (let i = 0; i < table.n; i++) if (mask[i] && !allowed.has(levelKey(rawValue(col, i)))) mask[i] = 0;
-      } else if (f.r) {
-        const lo = f.r[0], hi = f.r[1];
-        for (let i = 0; i < table.n; i++) {
-          if (!mask[i]) continue;
-          const v = rawValue(col, i);
-          if (v === null || (lo !== null && lo !== undefined && v < lo) || (hi !== null && hi !== undefined && v > hi)) mask[i] = 0;
+      if (!col || (!f.v && !f.r)) continue;
+      // Quick filters need the same individual predicates in several different intersections.
+      let cache = predicateMasks.get(col);
+      if (!cache) predicateMasks.set(col, cache = new Map());
+      const key = f.v ? JSON.stringify(f.v) : `range|${f.r[0]}|${f.r[1]}`;
+      let hit = cache.get(key);
+      if (!hit) {
+        hit = new Uint8Array(table.n);
+        if (f.v) {
+          const allowed = new Set(f.v);
+          if (col.kind === 'cat') {
+            const keep = new Uint8Array(col.levels.length + 1), codes = col.codes;
+            keep[0] = allowed.has(MISSING);
+            col.levels.forEach((v, j) => { keep[j + 1] = allowed.has(levelKey(v)); });
+            for (let i = 0; i < hit.length; i++) hit[i] = keep[codes[i] + 1];
+          } else for (let i = 0; i < hit.length; i++) hit[i] = allowed.has(levelKey(rawValue(col, i)));
+        } else {
+          const [lo, hi] = f.r;
+          for (let i = 0; i < hit.length; i++) {
+            const v = rawValue(col, i);
+            hit[i] = v !== null && !(lo != null && v < lo) && !(hi != null && v > hi);
+          }
         }
+        cache.set(key, hit);
+        if (cache.size > 4) cache.delete(cache.keys().next().value);
       }
+      if (!mask) mask = hit.slice();
+      else for (let i = 0; i < mask.length; i++) mask[i] &= hit[i];
     }
+    if (!mask) mask = new Uint8Array(table.n).fill(1);
     return mask;
   }
 
@@ -210,7 +259,21 @@
 
   function binner(col, rows, k) {
     // Categories and small integer sets group by value; other numbers by quantile bins.
-    if (col.kind === 'cat' || col.discrete) return i => ({key: levelKey(rawValue(col, i)), value: rawValue(col, i)});
+    const missing = {key: MISSING, value: null};
+    if (col.kind === 'cat') {
+      const levels = col.levels.map(value => ({value, key: levelKey(value)}));
+      return i => levels[col.codes[i]] || missing;
+    }
+    if (col.discrete) {
+      const levels = new Map();
+      return i => {
+        const value = col.data[i];
+        if (Number.isNaN(value)) return missing;
+        let level = levels.get(value);
+        if (!level) levels.set(value, level = {value, key: levelKey(value)});
+        return level;
+      };
+    }
     const edges = quantileEdges(rows.map(i => col.data[i]), k);
     // A bin holds [edge j, edge j+1); only the last one includes its upper edge.  Whole-number
     // fields name the last value inside the bin (17–21, 22–28) so no value reads as in two bins;
@@ -223,14 +286,14 @@
       if (last) range = hi === Infinity ? (whole ? fmtNum(lo) : '≥ ' + fmtNum(lo)) : `${fmtNum(lo)}–${fmtNum(hi)}`;
       else if (whole) range = hi - 1 === lo ? fmtNum(lo) : `${fmtNum(lo)}–${fmtNum(hi - 1)}`;
       else range = `${fmtNum(lo)} to <${fmtNum(hi)}`;
-      labels.push(`${j + 1}/${edges.length - 1}: ${range}`);
+      labels.push({key: `bin${j}`, value: {bin: j, label: `${j + 1}/${edges.length - 1}: ${range}`}, order: j});
     }
     return i => {
       const v = col.data[i];
-      if (Number.isNaN(v)) return {key: MISSING, value: null};
+      if (Number.isNaN(v)) return missing;
       let j = 0;
       while (j + 2 < edges.length && v >= edges[j + 1]) j++;
-      return {key: `bin${j}`, value: {bin: j, label: labels[j]}, order: j};
+      return labels[j];
     };
   }
 
@@ -244,24 +307,49 @@
     return Number(key.slice(3));
   }
 
+  const partitions = new WeakMap();
+  function sameRows(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  function copyGrouping(result, spec) {
+    return {...result, colorField: spec.color, styleField: spec.style, panelField: spec.panel,
+      groups: result.groups.map(g => ({...g, rows: g.rows.slice(), colorValue: g.colorValue && typeof g.colorValue === 'object'
+        ? {...g.colorValue} : g.colorValue})), panels: result.panels.map(p => ({...p}))};
+  }
   /**
    * Split rows into groups by up to three fields.
    * spec: {color, style, panel} field keys or null; qbins: quantile bins for continuous numbers.
    * Returns {panels:[{key,label,value}], groups:[{key,panel,color,style,label,colorKey,styleIndex,rows}]}.
    */
   function groupRows(table, rows, spec) {
+    // Roster and unit changes often select the same events. Compare actual ordered
+    // membership, then give each consumer its own mutable group and row arrays.
+    const key = JSON.stringify([spec.color, spec.style, spec.panel, spec.qbins]);
+    const last = partitions.get(table);
+    if (last && last.key === key && sameRows(last.rows, rows))
+      return copyGrouping(last.grouping, spec);
     const dims = ['color', 'style', 'panel'].map(d => {
       const col = spec[d] ? table.byKey.get(spec[d]) : null;
       return {d, col, bin: col ? binner(col, rows, spec.qbins || 3) : null};
     });
-    const map = new Map();
+    const map = new Map(), none = {key: '', value: undefined}, absent = () => none;
+    const [color, style, panel] = dims.map(x => x.bin || absent);
+    // Most rows revisit the same few triples. Intern their keys once per group.
+    const lookup = new Map();
     for (const i of rows) {
-      const parts = dims.map(x => (x.col ? x.bin(i) : {key: '', value: undefined}));
-      const key = parts.map(p => p.key).join(SEP);
-      let g = map.get(key);
+      const c = color(i), s = style(i), p = panel(i);
+      let styles = lookup.get(c);
+      if (!styles) lookup.set(c, styles = new Map());
+      let panels = styles.get(s);
+      if (!panels) styles.set(s, panels = new Map());
+      let g = panels.get(p);
       if (!g) {
-        g = {key, rows: [], parts};
-        map.set(key, g);
+        const key = c.key + SEP + s.key + SEP + p.key;
+        g = map.get(key);
+        if (!g) map.set(key, g = {key, rows: [], parts: [c, s, p]});
+        panels.set(p, g);
       }
       g.rows.push(i);
     }
@@ -284,8 +372,10 @@
       if (!panels.some(x => x.key === p.key)) panels.push({key: p.key, label: g.panelLabel});
       delete g.parts;
     }
-    return {groups, panels, colorField: spec.color, styleField: spec.style, panelField: spec.panel,
+    const result = {groups, panels, colorField: spec.color, styleField: spec.style, panelField: spec.panel,
       nColors: colorKeys.length, nStyles: styleKeys.length};
+    partitions.set(table, {key, rows: rows.slice(), grouping: result});
+    return copyGrouping(result, spec);
   }
 
   // --------------------------------------------------------------- markers
@@ -331,6 +421,14 @@
     return [best];
   }
 
+  // A marker's occurrences belong to the indexed events and alignment, independent of
+  // unit stability, display grouping and filters. Cache only rows actually requested.
+  const markerIndexes = new WeakMap(), markerOwners = new WeakMap();
+  function markerView(index) {
+    const view = index.result.slice();
+    markerOwners.set(view, index);
+    return view;
+  }
   /**
    * Per-row marker times relative to each row's event.
    * spec: {match:'window'|'trial'|'object', occ, end?}; start/end: indexEvents() maps;
@@ -338,14 +436,25 @@
    * 'window' takes the occurrences inside [anchor + pre, anchor + post] whatever
    * their trial or object, and its band ends at the next end event anywhere;
    * 'trial' and 'object' take the row's own trial (and object), unlimited by the window.
-   * Returns [{t, t2?}] per row (t2 = band end); empty array when unmatched.
+   * Returns read-only [{t, t2?}] per row (t2 = band end); empty array when unmatched.
    */
   function markerTimes(table, rows, start, spec, end, win) {
     const out = new Array(table.n);
     const inWindow = spec.match === 'window';
     if (inWindow && !(Array.isArray(win) && win.length === 2 && win.every(Number.isFinite))) throw new Error('A window marker needs the window.');
+    let indexes = markerIndexes.get(table);
+    if (!indexes) markerIndexes.set(table, indexes = []);
+    const key = JSON.stringify([spec.match, spec.occ, inWindow ? win : null]);
+    let index = indexes.find(x => x.start === start && x.end === end && x.key === key);
+    if (!index) {
+      index = {start, end, key, hits: new Array(table.n)};
+      indexes.unshift(index);
+      if (indexes.length > 6) indexes.pop();
+    }
+    if (index.rows && sameRows(index.rows, rows)) return markerView(index);
     const allStarts = start.all || [], allEnds = end ? end.all || [] : null;
     for (const i of rows) {
+      if (index.hits[i]) { out[i] = index.hits[i]; continue; }
       const anchor = table.t[i], trial = table.trial[i];
       let hits, stopAt = null;
       if (inWindow) {
@@ -358,16 +467,17 @@
         const ends = end ? (end.get(trial) || []).filter(sameObject) : null;
         if (ends) stopAt = t => ends.find(e => e.t >= t - 1e-9);
       }
-      out[i] = hits.map(h => {
+      out[i] = index.hits[i] = Object.freeze(hits.map(h => {
         const m = {t: h.t - anchor};
         if (stopAt) {
           const stop = stopAt(h.t);
           m.t2 = stop ? stop.t - anchor : NaN;
         }
-        return m;
-      });
+        return Object.freeze(m);
+      }));
     }
-    return out;
+    index.rows = rows.slice(); index.result = out.slice();
+    markerOwners.set(out, index); return out;
   }
   /**
    * The one time that stands for a row's marker in medians, sorting and the CSV:
@@ -395,7 +505,20 @@
     return lo;
   }
   /** Spikes with lo <= s < hi in one row's sorted relative spike list. */
-  const countIn = (spikes, lo, hi) => lowerBound(spikes, hi) - lowerBound(spikes, lo);
+  const windowEdges = new WeakMap();
+  function edgeAt(spikes, t, i) {
+    // A stationary handle or a small drag often has the same insertion index.
+    // Checking both neighbours preserves the half-open rule even after an edit.
+    if ((i === 0 || spikes[i - 1] < t) && (i === spikes.length || spikes[i] >= t)) return i;
+    return lowerBound(spikes, t);
+  }
+  function countIn(spikes, lo, hi) {
+    let edges = windowEdges.get(spikes);
+    if (!edges) { edges = {lo: 0, hi: 0}; windowEdges.set(spikes, edges); }
+    edges.lo = edgeAt(spikes, lo, edges.lo);
+    edges.hi = edgeAt(spikes, hi, edges.hi);
+    return edges.hi - edges.lo;
+  }
 
   // ------------------------------------------------------------------ PSTH
   function psthGrid(pre, post, bin, sigma) {
@@ -415,25 +538,92 @@
     return {n, pre, post, bin, sigma, radius, kernel, times, padLo: pre - radius * bin, padHi: pre + (n + radius) * bin};
   }
 
-  /** One row's (smoothed) rate curve on the grid, spikes/s. */
-  function rowCurve(spikes, grid) {
-    const {n, radius, kernel, bin, padLo} = grid;
+  /** Padded half-open spike counts, using the grid's exact origin. */
+  const binScratch = new WeakMap();
+  function binSpikes(spikes, grid) {
+    const {n, radius, bin, padLo} = grid;
     const m = n + 2 * radius;
-    const counts = new Float64Array(m);
+    let counts = binScratch.get(grid);
+    if (counts?.length === m) counts.fill(0);
+    else { counts = new Float64Array(m); binScratch.set(grid, counts); }
     const first = lowerBound(spikes, padLo - 1e-12);
     for (let s = first; s < spikes.length; s++) {
       const j = Math.floor((spikes[s] - padLo) / bin + 1e-9);
       if (j >= m) break;
       if (j >= 0) counts[j] += 1;
     }
-    const out = new Float64Array(n);
-    for (let j = 0; j < n; j++) {
+    return counts;
+  }
+
+  /** Raw bins for the explorer's whole sigma range. Keep edge spikes separately, since
+   * the original floor uses the rounded, radius-dependent padLo and a lower-bound guard.
+   * Within the supported ±10 s window and bin >= .005 s, shifting the origin introduces
+   * < 1e-11 bin of roundoff. The 1e-8 boundary region also covers both explicit epsilons.
+   * Other grids use the unrestricted reference binning path. */
+  function smoothingBins(spikes, grid) {
+    const {n, pre, post, bin} = grid;
+    if (pre < -10 || post > 10 || bin < 0.005 || bin > 0.2) return null;
+    const radius = Math.ceil(0.4 / bin - 1e-9), counts = new Uint32Array(n + 2 * radius), edges = [];
+    for (let k = lowerBound(spikes, pre - (radius + 1) * bin); k < spikes.length; k++) {
+      const t = spikes[k], q = (t - pre) / bin;
+      if (q >= n + radius + 1) break;
+      if (Math.abs(q - Math.round(q)) <= 1e-8) { edges.push(t); continue; }
+      const i = Math.floor(q) + radius;
+      if (i >= 0 && i < counts.length) counts[i]++;
+    }
+    return {pre, n, bin, radius, counts, edges};
+  }
+
+  function curveFromBins(spikes, grid, raw) {
+    if (!raw || raw.pre !== grid.pre || raw.n !== grid.n || raw.bin !== grid.bin || raw.radius < grid.radius)
+      return rowCurve(spikes, grid);
+    const offset = raw.radius - grid.radius, length = grid.n + 2 * grid.radius;
+    let counts = raw.counts.subarray(offset, offset + length);
+    if (raw.edges.length) {
+      counts = counts.slice();
+      for (const t of raw.edges) {
+        if (t < grid.padLo - 1e-12) continue;
+        const i = Math.floor((t - grid.padLo) / grid.bin + 1e-9);
+        if (i >= 0 && i < length) counts[i]++;
+      }
+    }
+    return convolveCounts(counts, grid);
+  }
+
+  function convolveCounts(counts, grid) {
+    const {n, kernel, bin} = grid, out = new Float64Array(n);
+    // With fine bins a wide Gaussian mostly encounters empty bins. Accumulate
+    // nonzero bins in increasing input order, exactly the original order per output.
+    if (kernel.length >= 65) {
+      for (let i = 0; i < counts.length; i++) {
+        const c = counts[i];
+        if (!c) continue;
+        const start = Math.max(0, i - kernel.length + 1), end = Math.min(i, n - 1);
+        if (c === 1) for (let j = start; j <= end; j++) out[j] += kernel[i - j];
+        else for (let j = start; j <= end; j++) out[j] += c * kernel[i - j];
+      }
+      for (let j = 0; j < n; j++) out[j] /= bin;
+      return out;
+    }
+    let j = 0;
+    for (; j + 3 < n; j += 4) {
+      let a = 0, b = 0, c = 0, d = 0;
+      for (let k = 0; k < kernel.length; k++) {
+        const w = kernel[k], i = j + k;
+        a += counts[i] * w; b += counts[i + 1] * w;
+        c += counts[i + 2] * w; d += counts[i + 3] * w;
+      }
+      out[j] = a / bin; out[j + 1] = b / bin; out[j + 2] = c / bin; out[j + 3] = d / bin;
+    }
+    for (; j < n; j++) {
       let acc = 0;
       for (let k = 0; k < kernel.length; k++) acc += counts[j + k] * kernel[k];
       out[j] = acc / bin;
     }
     return out;
   }
+
+  function rowCurve(spikes, grid) { return convolveCounts(binSpikes(spikes, grid), grid); }
 
   function meanSem(units, n) {
     const mean = new Float64Array(n), sem = new Float64Array(n);
@@ -485,11 +675,28 @@
   }
 
   /** Count-window rate per row, and the group mean ± SEM under the weighting. */
-  function windowRates(rows, spikesOf, trialOf, lo, hi, weight) {
-    const rate = i => Float64Array.of(countIn(spikesOf(i), lo, hi) / (hi - lo));
-    const units = unitsOf(rows, rate, trialOf, weight);
-    const {mean, sem} = meanSem(units, 1);
-    return {mean: mean[0], sem: sem[0], n: units.length, values: units.map(u => u[0])};
+  function windowRates(rows, spikesOf, trialOf, lo, hi, weight, countOf) {
+    const count = countOf || (i => countIn(spikesOf(i), lo, hi));
+    const values = [];
+    const span = hi - lo;
+    if (weight === 'trial') {
+      const sums = new Map();
+      for (const i of rows) {
+        const t = trialOf[i], rate = count(i) / span;
+        const acc = sums.get(t);
+        if (acc) { acc.sum += rate; acc.n++; }
+        else sums.set(t, {sum: rate, n: 1});
+      }
+      for (const acc of sums.values()) values.push(acc.sum / acc.n);
+    } else {
+      for (const i of rows) values.push(count(i) / span);
+    }
+    const n = values.length;
+    let sum = 0, ss = 0;
+    for (const v of values) sum += v;
+    const mean = sum / n;
+    for (const v of values) ss += (v - mean) ** 2;
+    return {mean, sem: n > 1 ? Math.sqrt(ss / (n - 1)) / Math.sqrt(n) : n ? 0 : NaN, n, values};
   }
   /**
    * Gaussian-weighted mean of each value and its neighbours, sigma in positions (rows); the
@@ -509,11 +716,13 @@
 
   // --------------------------------------------------------------- sorting
   /** Sort keys: 'session' | 'count' | 'marker:<id>' | 'field:<key>'. Missing values last; ties by time. */
+  const sortOrders = new WeakMap();
   function sortRows(table, rows, key, dir, ctx) {
-    let value;
+    let value, marker;
     if (key === 'count') value = i => ctx.count(i);
     else if (key && key.startsWith('marker:')) {
       const times = ctx.markers && ctx.markers[key.slice(7)];
+      marker = times;
       value = i => markerLatency(times && times[i]);
     } else if (key && key.startsWith('field:')) {
       const col = table.byKey.get(key.slice(6));
@@ -521,13 +730,33 @@
       else if (col) value = i => col.data[i];
     }
     if (!value) value = i => table.t[i];
-    const v = new Map(rows.map(i => [i, value(i)]));
-    return rows.slice().sort((a, b) => {
-      const x = v.get(a), y = v.get(b);
+    let orders = sortOrders.get(table);
+    if (!orders) sortOrders.set(table, orders = []);
+    const prior = orders.find(o => o.key === key && o.dir === dir && sameRows(o.rows, rows));
+    if (prior) {
+      let same = true;
+      const owner = marker && markerOwners.get(marker);
+      if (owner && prior.owner === owner) {
+        // Cached hits are immutable; a caller may replace a row in its private outer array.
+        for (const i of rows) if (marker[i] !== owner.hits[i] || prior.marker[i] !== marker[i]) { same = false; break; }
+      } else {
+        for (const i of rows) if (!Object.is(prior.v[i], value(i))) { same = false; break; }
+      }
+      if (same) return prior.sorted.slice();
+    }
+    const v = new Float64Array(table.t.length);
+    for (const i of rows) v[i] = value(i);
+    const sorted = rows.slice().sort((a, b) => {
+      const x = v[a], y = v[b];
       const xm = !Number.isFinite(x), ym = !Number.isFinite(y);
       if (xm || ym) return xm && ym ? table.t[a] - table.t[b] : xm ? 1 : -1;
       return (x - y) * dir || table.t[a] - table.t[b];
     });
+    if (prior) orders.splice(orders.indexOf(prior), 1);
+    const owner = marker && markerOwners.get(marker);
+    orders.unshift({key, dir, rows: rows.slice(), v, sorted: sorted.slice(), owner, marker: owner && marker.slice()});
+    if (orders.length > 6) orders.pop();
+    return sorted;
   }
 
   // ------------------------------------------------------------ population
@@ -565,29 +794,69 @@
    * as imitation_phys.explorer_core.select_stable_population, over at most 60 seeds.
    * Returns indices into masks and the shared-trial count.
    */
+  let lastRoster = null;
   function bestSubset(masks, nbits, maxSeeds = 60) {
-    const seen = new Set(), seeds = [];
+    // The same candidate pool can be selected again after a manual edit. Validate
+    // the actual bits: callers may reorder neurons, copy masks, or edit them.
+    if (lastRoster?.nbits === nbits && lastRoster.maxSeeds === maxSeeds &&
+        masks.length === lastRoster.masks.length && masks.every((m, i) => sameRows(m, lastRoster.masks[i])))
+      return {indices: lastRoster.indices.slice(), trials: lastRoster.trials};
+    const seeds = [], distinct = new Map(), candidates = [];
     masks.forEach((m, i) => {
-      const c = popcount(m, nbits);
-      const key = Array.from(m).join(',');
-      if (c && !seen.has(key)) { seen.add(key); seeds.push({i, c}); }
+      let hash = 2166136261;
+      for (let j = 0; j < m.length; j++) hash = Math.imul(hash ^ m[j], 16777619);
+      const bucket = distinct.get(hash);
+      let candidate = bucket?.find(item => sameRows(item.mask, m));
+      if (!candidate) {
+        const w = new Uint32Array(Math.ceil(nbits / 32));
+        for (let j = 0; j < Math.ceil(nbits / 8); j++) w[j >>> 2] |= m[j] << (8 * (j & 3));
+        if (nbits % 32) w[w.length - 1] &= 0xffffffff >>> (32 - nbits % 32);
+        candidate = {w, mask: m, ids: []};
+        if (bucket) bucket.push(candidate); else distinct.set(hash, [candidate]);
+        candidates.push(candidate);
+        const c = popcount(m, nbits);
+        if (c) seeds.push({candidate, i, c});
+      }
+      candidate.ids.push(i);
     });
     seeds.sort((a, b) => b.c - a.c || a.i - b.i);
     let best = null;
-    for (const {i: seed} of seeds.slice(0, maxSeeds)) {
-      let shared = masks[seed], chosen = [seed], count = popcount(shared, nbits);
-      const remaining = new Set(masks.keys());
-      remaining.delete(seed);
-      for (;;) {
-        let pick = -1, pickCount = -1;
-        for (const j of remaining) { const c = andCount(shared, masks[j], nbits); if (c > pickCount) { pickCount = c; pick = j; } }
-        if (pick < 0 || (chosen.length + 1) * pickCount < chosen.length * count) break;
-        shared = andMask(shared, masks[pick]); chosen.push(pick); remaining.delete(pick); count = pickCount;
+    for (const {candidate, c} of seeds.slice(0, maxSeeds)) {
+      // An intersection can only shrink from its seed, even if every remaining neuron joins.
+      if (best && (masks.length * c < best.score || (masks.length * c === best.score && c <= best.count))) continue;
+      const shared = candidate.w.slice(), chosen = [];
+      const remaining = candidates.slice();
+      let count = c;
+      while (remaining.length) {
+        let pick = null, pickCount = -1, len = 0;
+        for (const item of remaining) {
+          let overlap = 0;
+          const w = item.w;
+          for (let k = 0; k < w.length; k++) {
+            let v = shared[k] & w[k];
+            v -= (v >>> 1) & 0x55555555;
+            v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+            overlap += Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+          }
+          if (overlap === count) { for (const id of item.ids) chosen.push(id); }
+          else {
+            remaining[len++] = item;
+            if (overlap > pickCount) { pickCount = overlap; pick = item; }
+          }
+        }
+        remaining.length = len;
+        if (!pick || (chosen.length + 1) * pickCount < chosen.length * count) break;
+        for (let k = 0; k < shared.length; k++) shared[k] &= pick.w[k];
+        count = pickCount;
       }
       const score = chosen.length * count;
       if (!best || score > best.score || (score === best.score && count > best.count)) best = {score, count, chosen};
     }
-    return best ? {indices: best.chosen.sort((a, b) => a - b), trials: best.count} : {indices: [], trials: 0};
+    const result = best ? {indices: best.chosen.sort((a, b) => a - b), trials: best.count} : {indices: [], trials: 0};
+    if (masks.reduce((n, m) => n + m.length, 0) <= 1e6) {
+      lastRoster = {nbits, maxSeeds, masks: masks.map(m => Uint8Array.from(m)), indices: result.indices.slice(), trials: result.trials};
+    }
+    return result;
   }
   /** All-ones mask over nbits (bits beyond nbits stay clear). */
   function fullMask(nbits) {
@@ -670,35 +939,22 @@
    * reaches luma 0.5 (0.299 R + 0.587 G + 0.114 B).  This ports that search
    * exactly.  Returns '#rrggbb', or null for an ID outside that convention.
    */
-  const stimulusCache = new Map();
+  // Generator output for its discrete hue indices (0..99), in index order.
+  const stimulusColors = [
+    '#fe4848', '#fe4b3f', '#fe4d35', '#fe4f28', '#fe511c', '#fe540c', '#fb5900', '#eb6100', '#dc6800', '#d06f00',
+    '#c57500', '#ba7a00', '#b17e00', '#a98200', '#a18600', '#9b8a00', '#948d00', '#8f9000', '#899300', '#839600',
+    '#7c9900', '#769c00', '#6fa000', '#68a400', '#60a800', '#58ac00', '#50b000', '#47b400', '#3eb900', '#34be00',
+    '#2ac300', '#1fc900', '#14ce00', '#08d500', '#00d804', '#00d610', '#00d31d', '#00d129', '#00cf35', '#00cc40',
+    '#00ca4c', '#00c857', '#00c662', '#00c46c', '#00c277', '#00c081', '#00be8b', '#00bc95', '#00ba9e', '#00b8a7',
+    '#00b6b1', '#00b4ba', '#00b2c4', '#00b0cf', '#00aedc', '#00abea', '#00a8fa', '#0ca1fe', '#1c99fe', '#2892fe',
+    '#348cfe', '#3f87fe', '#4882fe', '#517efe', '#597afe', '#6176fe', '#6773fe', '#6c6ffe', '#726cfe', '#786afe',
+    '#7f67fe', '#8563fe', '#8b60fe', '#935dfe', '#9a59fe', '#a255fe', '#aa50fe', '#b24cfe', '#bb47fe', '#c443fe',
+    '#ce3efe', '#d839fe', '#e433fe', '#f02cfe', '#fb27fe', '#fe27f4', '#fe2ae7', '#fe2cdb', '#fe2fcf', '#fe31c3',
+    '#fe33b8', '#fe35ad', '#fe38a2', '#fe3997', '#fe3c8d', '#fe3e82', '#fe3f78', '#fe426f', '#fe4365', '#fe455b',
+  ];
   function stimulusColor(imageId) {
-    const m = /^(squar|bars)equalum_(\d+)_/.exec(String(imageId ?? ''));
-    if (!m || Number(m[2]) > 99) return null;
-    const idx = Number(m[2]);
-    if (stimulusCache.has(idx)) return stimulusCache.get(idx);
-    const h = (idx * 99 / 100) / 100;
-    let best = null, bestSat = 0;
-    for (let k = 0; k < 200; k++) {
-      const sat = 1 + k * (-1 / 199);   // the generator's linspace(1, 0, 200)
-      let lo = 0, hi = 1;
-      for (let it = 0; it < 50; it++) {
-        const val = (lo + hi) / 2;
-        const rgb = hsvToRgb(h, sat, val);
-        const luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-        if (Math.abs(luma - 0.5) < 0.001) { if (sat > bestSat) { bestSat = sat; best = rgb; } break; }
-        if (luma < 0.5) lo = val; else hi = val;
-      }
-      if (bestSat > 0.8) break;
-    }
-    const rgb = best ? best.map(c => Math.trunc(c * 255)) : [127, 127, 127];
-    const hex = '#' + rgb.map(v => v.toString(16).padStart(2, '0')).join('');
-    stimulusCache.set(idx, hex);
-    return hex;
-  }
-  function hsvToRgb(h, s, v) {   // Python colorsys.hsv_to_rgb
-    if (s === 0) return [v, v, v];
-    const i = Math.trunc(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
-    return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
+    const m = /^(?:squar|bars)equalum_(\d+)_/.exec(imageId);
+    return m ? stimulusColors[Number(m[1])] || null : null;
   }
 
   /**
@@ -709,31 +965,57 @@
   function prepareBehavior(json) {
     const tr = json.trials, ob = json.objects;
     const nT = tr.id.length, nO = ob.t.length;
-    const pos = new Map(tr.id.map((id, i) => [id, i]));
-    const trials = {n: nT, id: Int32Array.from(tr.id), start: Float64Array.from(tr.start), stop: Float64Array.from(tr.stop),
+    const pos = new Map();
+    for (let i = 0; i < nT; i++) pos.set(tr.id[i], i);
+    const trials = {n: nT, id: new Int32Array(tr.id), start: new Float64Array(tr.start), stop: new Float64Array(tr.stop),
       complete: tr.complete, initiated: tr.initiated || tr.id.map(() => null), world: tr.world, intention: tr.intention,
       success: tr.success, pos};
-    const objects = {n: nO, trial: Int32Array.from(ob.trial), uid: ob.uid, rowId: Int32Array.from(ob.row_id),
-      t: Float64Array.from(ob.t), onset: Float64Array.from(ob.onset, v => (v === null ? NaN : v)),
+    const colors = new Map();
+    const objects = {n: nO, trial: new Int32Array(ob.trial), uid: ob.uid, rowId: new Int32Array(ob.row_id),
+      t: new Float64Array(ob.t), onset: Float64Array.from(ob.onset, v => (v === null ? NaN : v)),
       role: ob.role, action: ob.action, outcome: ob.outcome, correct: ob.correct, bar: ob.bar, image: ob.image_id, order: ob.order,
-      tpos: new Int32Array(nO), lane: new Int8Array(nO), lanes: new Int8Array(nO), color: ob.image_id.map(stimulusColor)};
-    const byTrial = Array.from({length: nT}, () => []);
-    const key = new Map();
+      tpos: new Int32Array(nO), lane: new Int8Array(nO), lanes: new Int8Array(nO), color: ob.image_id.map(id => {
+        if (!colors.has(id)) colors.set(id, stimulusColor(id));
+        return colors.get(id);
+      })};
+    const unordered = new Set(), previous = new Int32Array(nT).fill(-1);
+    const preyCount = new Uint32Array(nT), predatorCount = new Uint32Array(nT);
+    const byOrder = (a, b) => (ob.order[a] ?? 1e9) - (ob.order[b] ?? 1e9) || ob.t[a] - ob.t[b];
     for (let k = 0; k < nO; k++) {
-      const p = pos.has(ob.trial[k]) ? pos.get(ob.trial[k]) : -1;
+      const p = pos.get(ob.trial[k]) ?? -1;
       objects.tpos[k] = p;
-      if (p >= 0) byTrial[p].push(k);
-      key.set(`${ob.trial[k]}|${ob.uid[k]}`, k);
+      if (p < 0) continue;
+      if (previous[p] >= 0 && byOrder(previous[p], k) > 0) unordered.add(p);
+      previous[p] = k;
+      if (ob.role[k] === 'prey') objects.lane[k] = preyCount[p]++;
+      else if (ob.role[k] === 'predator') objects.lane[k] = predatorCount[p]++;
     }
-    for (const list of byTrial) {
-      list.sort((a, b) => (ob.order[a] ?? 1e9) - (ob.order[b] ?? 1e9) || ob.t[a] - ob.t[b]);
-      for (const role of ['prey', 'predator']) {
-        const same = list.filter(k => ob.role[k] === role);
-        same.forEach((k, r) => { objects.lane[k] = r; objects.lanes[k] = same.length; });
+    const behavior = {sessionId: json.session_id, trials, objects};
+    // The timeline draws objects from its time slice. Build per-trial lists
+    // only for the trial inspector, or when an out-of-order trial needs sorting.
+    lazy(behavior, 'byTrial', () => {
+      const lists = Array.from({length: nT}, () => []);
+      for (let k = 0; k < nO; k++) if (objects.tpos[k] >= 0) lists[objects.tpos[k]].push(k);
+      for (const p of unordered) lists[p].sort(byOrder);
+      return lists;
+    });
+    for (const p of unordered) {
+      let prey = 0, predator = 0;
+      for (const k of behavior.byTrial[p]) {
+        if (ob.role[k] === 'prey') objects.lane[k] = prey++;
+        else if (ob.role[k] === 'predator') objects.lane[k] = predator++;
       }
     }
-    // Objects in time order (the payload order) for range queries.
-    return {sessionId: json.session_id, trials, objects, byTrial, key};
+    for (let k = 0; k < nO; k++) {
+      const p = objects.tpos[k];
+      objects.lanes[k] = ob.role[k] === 'prey' ? preyCount[p] : ob.role[k] === 'predator' ? predatorCount[p] : 0;
+    }
+    lazy(behavior, 'key', () => {
+      const key = new Map();
+      for (let k = 0; k < nO; k++) key.set(`${ob.trial[k]}|${ob.uid[k]}`, k);
+      return key;
+    });
+    return behavior;
   }
 
   /** A /api/explorer/spiketrain payload as sorted session times (s): t[i] = tick_s * (dt[0] + … + dt[i]). */
@@ -744,6 +1026,63 @@
     return t;
   }
 
+  // Match NumPy rint, including exact half-tick boundaries.
+  function roundEven(x) {
+    const nearest = Math.round(x);
+    return nearest - x === 0.5 && nearest % 2 ? nearest - 1 : nearest;
+  }
+
+  /** Decode a /api/explorer/raster?format=train binary packet (EGT1 or EGT2) into {raster, train}. */
+  function decodeUnitView(buffer) {
+    const view = new DataView(buffer);
+    const format = view.getUint32(0);
+    if (format !== 0x45475431 && format !== 0x45475432) throw Error('Invalid spike train format.');
+    const size = view.getUint32(4, true);
+    const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, size)));
+    const offset = 8 + Math.ceil(size / 8) * 8;
+    const scale = 10 ** meta.decimals;
+    if (format === 0x45475432) {
+      const {clock} = meta;
+      delete meta.clock;
+      const bytes = new Uint8Array(buffer, offset), train = new Float64Array(clock.size);
+      for (let plane = 0; plane < clock.width; plane++) {
+        const base = plane * train.length, place = 256 ** plane;
+        for (let i = 0; i < train.length; i++) train[i] += place * bytes[base + i];
+      }
+      let tick = clock.first;
+      for (let i = 0; i < train.length; i++) { tick += train[i]; train[i] = tick; }
+      const lane = clock.width * train.length, ratio = Math.round(meta.tick_s * scale);
+      let pos = lane + Math.ceil(train.length / 8);
+      meta.spikesT = clock.lengths.map((n, row) => {
+        const relative = new Float64Array(n), start = clock.starts[row], origin = clock.anchors[row];
+        for (let j = 0; j < n; j++) {
+          const carry = (bytes[pos + (j >> 3)] >> (j & 7)) & 1;
+          const value = train[start + j] - origin + carry;
+          relative[j] = value === 0 && start + j < clock.before[row] ? -0 : value / scale;
+        }
+        pos += Math.ceil(n / 8);
+        return relative;
+      });
+      for (let i = 0; i < train.length; i++) {
+        const tie = (bytes[lane + (i >> 3)] >> (i & 7)) & 1;
+        train[i] = (Math.floor((train[i] + ratio / 2) / ratio) - tie) * meta.tick_s;
+      }
+      return {raster: meta, train};
+    }
+    const anchors = new Float64Array(buffer, offset, meta.n);
+    const train = new Float64Array(buffer, offset + 8 * meta.n);
+    const [lo, hi] = meta.window;
+    meta.spikesT = Array.from(anchors, t => {
+      const start = lowerBound(train, t + lo), end = lowerBound(train, t + hi);
+      const relative = new Float64Array(end - start);
+      for (let i = start; i < end; i++) relative[i - start] = roundEven((train[i] - t) * scale) / scale;
+      return relative;
+    });
+    for (let i = 0; i < train.length; i++) train[i] = (roundEven(train[i] / meta.tick_s) || 0) * meta.tick_s;
+    return {raster: meta, train};
+  }
+
+  const lastSpikeView = new WeakMap();
   /**
    * Spikes of sorted times `t` in [t0, t1) counted into `width` equal columns
    * (the timeline's pixels).  `ref` is the 95th percentile of the non-empty
@@ -752,11 +1091,38 @@
    * once they are not.  `n` is the number of spikes in the range.
    */
   function spikeColumns(t, t0, t1, width) {
-    const counts = new Uint32Array(Math.max(1, width));
-    const i0 = lowerBound(t, t0), i1 = lowerBound(t, t1), scale = counts.length / Math.max(1e-12, t1 - t0);
+    const i0 = lowerBound(t, t0), i1 = lowerBound(t, t1);
+    const prior = lastSpikeView.get(t);
+    const nCols = Math.trunc(Math.max(1, width)), scale = nCols / Math.max(1e-12, t1 - t0);
+    const sameView = prior && prior.t0 === t0 && prior.t1 === t1 && prior.width === width && prior.n === i1 - i0;
+    if (sameView && prior.edges) {
+      // In a sorted train, the first and last spikes bound every spike in a column.
+      let j = 0;
+      while (j < prior.edges.length && t[i0 + prior.edges[j]] === prior.times[j]) j++;
+      if (j === prior.edges.length) return {counts: prior.counts.slice(), ref: prior.ref, n: prior.n};
+    }
+    const counts = new Uint32Array(nCols);
     for (let i = i0; i < i1; i++) counts[Math.min(counts.length - 1, Math.floor((t[i] - t0) * scale))]++;
-    const full = Array.from(counts).filter(c => c > 0).sort((a, b) => a - b);
-    const ref = full.length ? Math.max(1, full[Math.min(full.length - 1, Math.floor(0.95 * full.length))]) : 1;
+    const ordered = counts.slice().sort();
+    let empty = 0;
+    while (empty < ordered.length && !ordered[empty]) empty++;
+    const ref = ordered[empty + Math.floor(0.95 * (ordered.length - empty))] || 1;
+    const view = {t0, t1, width, n: i1 - i0};
+    if (sameView) {
+      // Only index a revisited viewport. Panning through new viewports needs no snapshots.
+      const edges = [];
+      let start = 0;
+      for (const count of counts) if (count) {
+        edges.push(start);
+        start += count;
+        if (count > 1) edges.push(start - 1);
+      }
+      view.edges = Int32Array.from(edges);
+      view.times = Float64Array.from(edges, index => t[i0 + index]);
+      view.counts = counts.slice();
+      view.ref = ref;
+    }
+    lastSpikeView.set(t, view);
     return {counts, ref, n: i1 - i0};
   }
 
@@ -919,9 +1285,9 @@
   }
 
   return {GUARD_S, MISSING, SEP, FIELD_LABELS, LEVEL_ORDER, fieldLabel, formatLevel, fmtNum, humanize, levelKey,
-    stimulusColor, prepareBehavior, decodeSpikeTrain, spikeColumns, timeAtPos, posAtTime, behaviorView, viewTrials, yokedTrials, upperBound,
+    stimulusColor, prepareBehavior, decodeSpikeTrain, decodeUnitView, spikeColumns, timeAtPos, posAtTime, behaviorView, viewTrials, yokedTrials, upperBound,
     prepareTable, rawValue, fieldLevels, filterMask, eligibility, quantileEdges, groupRows, indexEvents, eventsBetween,
-    markerTimes, markerLatency, median, countIn, lowerBound, psthGrid, rowCurve, psth, psthFromCurves, thin, windowRates, smoothRows, sortRows, encodeState, decodeState,
+    markerTimes, markerLatency, median, countIn, lowerBound, psthGrid, rowCurve, smoothingBins, curveFromBins, psth, psthFromCurves, thin, windowRates, smoothRows, sortRows, encodeState, decodeState,
     populationUnitList, populationDifference, decodeMask, andMask, andCount, popcount, fullMask, bestSubset, heatColor, project3d, hash,
     stableJSON, stateChanges, compareEvidence, findingMatches};
 });

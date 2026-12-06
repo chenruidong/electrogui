@@ -77,13 +77,13 @@
    * mixed in full: rates are often small whole numbers over a fixed window, whose float64 low
    * word is 0 and whose high word varies only in its top bits.
    */
+  const buf = new Float64Array(1), words = new Uint32Array(buf.buffer);
   function hashParts(parts, seed) {
     let h = (seed === undefined ? 0x9747b28c : seed) | 0, len = 0;
     const mix = k => {
       k = Math.imul(k, 0xcc9e2d51); k = (k << 15) | (k >>> 17); k = Math.imul(k, 0x1b873593);
       h ^= k; h = (h << 13) | (h >>> 19); h = (Math.imul(h, 5) + 0xe6546b64) | 0; len++;
     };
-    const buf = new Float64Array(1), words = new Uint32Array(buf.buffer);
     for (const part of parts) {
       if (typeof part === 'string') { for (let i = 0; i < part.length; i++) mix(part.charCodeAt(i)); mix(0x1f1f1f1f); continue; }
       for (let i = 0; i < part.length; i++) { buf[0] = part[i]; mix(words[0]); mix(words[1]); }
@@ -190,12 +190,37 @@
    * Every comparison of the bars: groups are {key, panel, values} in bar order.
    * pairs[k] = {i, j, a, b (keys), n_a, n_b, diff (mean a - mean b), p, p_holm, stars, exact, permutations}.
    */
+  const pairCache = new Map(), samples = new Map();
+  let sampleId = 0;
+  function sameSample(snapshot, values) {
+    if (snapshot.length !== values.length) return false;
+    for (let k = 0; k < values.length; k++) if (!Object.is(snapshot[k], values[k])) return false;
+    return true;
+  }
   function rateTests(groups) {
     const plan = comparisons(groups), m = plan.pairs.length;
     const budget = Math.max(10000, 1200 * m);
+    // Worker messages clone the inputs. Verify each sample once, then retain pair
+    // results for unchanged bars across edits to the other groups.
+    const ids = groups.map(g => {
+      const old = samples.get(g.key);
+      if (old && sameSample(old.values, g.values)) return old.id;
+      const id = ++sampleId;
+      if (g.values.length <= 8192) {
+        samples.set(g.key, {id, values: Float64Array.from(g.values)});
+        if (samples.size > 96) samples.delete(samples.keys().next().value);
+      }
+      return id;
+    });
     const pairs = plan.pairs.map(([i, j]) => {
       const a = groups[i].values, b = groups[j].values;
-      const t = permutationTest(a, b, {permutations: budget});
+      const key = `${budget}|${ids[i]}|${ids[j]}`;
+      let t = pairCache.get(key);
+      if (!t) {
+        t = permutationTest(a, b, {permutations: budget});
+        pairCache.set(key, t);
+        if (pairCache.size > 96) pairCache.delete(pairCache.keys().next().value);
+      }
       return {i, j, a: groups[i].key, b: groups[j].key, n_a: a.length, n_b: b.length, diff: t.diff, p: t.p,
         exact: t.exact, permutations: t.permutations};
     });

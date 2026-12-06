@@ -29,12 +29,11 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import imitation_phys
-from imitation_phys import explorer_core
 from imitation_phys.derived_cache import SourceChangedError
 from imitation_phys.session_store import SessionStore
 
@@ -48,7 +47,13 @@ from .preview import preview
 from .result_viewer import ResultViewerFinder
 from .unit_notes import read_unit_notes
 from . import explorer
-from .explorer_cache import ExplorerCache, GzipBody, signature
+from .explorer_cache import ExplorerCache, GzipBody, digest, encoded, signature
+
+
+def _validate_explorer_format(what, query):
+    if "format" in query and what in ("raster", "open"):
+        if what == "open" or query["format"] != ["train"]:
+            raise ValueError("Only raster supports the optional format=train parameter, supplied once.")
 
 
 def default_open_params(sid):
@@ -75,6 +80,11 @@ class Application:
         self.open_requests = {}
         self.recent_opens = OrderedDict()
         self.recent_rosters = OrderedDict()
+        self.response_bodies = OrderedDict()
+        self.response_bytes = 0
+        self.response_limit = 32 * 1024 * 1024
+        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="explorer-cache")
+        self.cache_slots = threading.BoundedSemaphore(2)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-compute")
         self.preview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-preview")
 
@@ -135,10 +145,9 @@ class Application:
             if request["action"] == "load":
                 result = loaded.metadata()
             elif request["action"] == "stable_selection":
-                from imitation_phys.explorer_core import select_stable_population
                 with self.lock:
                     job["message"] = "Selecting SUA/MUA units for shared stable neuron × trial coverage."
-                result = select_stable_population(loaded)
+                result = explorer.stable_roster(loaded)
             elif request["action"] == "annotate":
                 base_result = request.get("_base_result")
                 if not isinstance(base_result, dict) or base_result.get("session_id") != loaded.session_id:
@@ -239,15 +248,24 @@ class Application:
             self.loaded_sources[sid] = source
             return loaded
 
-    def warm_default(self, sid):
-        self.explorer_response("open", {k: [v] for k, v in default_open_params(sid).items()})
+    def warm_default(self, sid, *, train=True):
+        query = {k: [v] for k, v in default_open_params(sid).items()}
+        self.explorer_response("open", query)
+        # Only the small summary is needed to resolve the browser's default unit.
+        summary = json.loads(gzip.decompress(self.explorer_response("session", query)))
+        resolved = self._open_query(summary, query)
+        for endpoint in ("table", "raster", "behavior", "spiketrain", "stability"):
+            self.explorer_response(endpoint, resolved)
         static = _PACKAGES["electro_gui"] / "static"
         for name in ("explorer.css", "core.js", "stats.js", "explorer.js"):
             path = static / name
             static_body(path, signature(path), True)
+        if train:
+            self.explorer_response("raster", {**resolved, "format": ["train"]})
 
-    def explorer_response(self, what, query):
+    def explorer_response(self, what, query, *, defer_write=False):
         """Cached HTTP representation. Hits never acquire the mutable session-store lock."""
+        _validate_explorer_format(what, query)
         cache = self.response_cache
         if what not in cache.parameters and what != "unit-notes":
             return self.explore(what, query)
@@ -262,7 +280,7 @@ class Application:
                 raise ValueError("Session source or labels changed. Reopen the session.")
 
         if what != "open":
-            return self._explorer_body(what, query, sid, source, validate)
+            return self._explorer_body(what, query, sid, source, validate, defer_write)
         # Share the actual result of an in-flight open, even on a read-only
         # cache or when the compressed view exceeds the disk budget.
         key = cache.key(source, sid, what, query)
@@ -282,7 +300,7 @@ class Application:
             validate()
             return body
         try:
-            body = self._explorer_body(what, query, sid, source, validate)
+            body = self._explorer_body(what, query, sid, source, validate, defer_write)
             if body.reusable and len(body) <= 8 * 1024 * 1024:
                 with self.lock:
                     self.recent_opens[key] = body
@@ -297,7 +315,68 @@ class Application:
             with self.lock:
                 self.open_requests.pop(key, None)
 
-    def _explorer_body(self, what, query, sid, source, validate):
+    def _memory_body(self, key):
+        with self.lock:
+            body = self.response_bodies.get(key)
+            if body is not None:
+                self.response_bodies.move_to_end(key)
+            return body
+
+    def _remember_body(self, key, body):
+        if len(body) > self.response_limit:
+            return
+        with self.lock:
+            previous = self.response_bodies.pop(key, None)
+            self.response_bytes += len(body) - (len(previous) if previous is not None else 0)
+            self.response_bodies[key] = body
+            while self.response_bytes > self.response_limit or len(self.response_bodies) > 512:
+                self.response_bytes -= len(self.response_bodies.popitem(last=False)[1])
+
+    def _read_body(self, key):
+        body = self._memory_body(key)
+        if body is None:
+            body = self.response_cache.read(key)
+            if body is not None:
+                self._remember_body(key, body)
+        return body
+
+    def _background_cache(self, operation, *args):
+        if not self.cache_slots.acquire(blocking=False):
+            return False
+        try:
+            future = self.writer.submit(operation, *args)
+        except RuntimeError:  # Server is shutting down.
+            self.cache_slots.release()
+            return False
+        future.add_done_callback(lambda _: self.cache_slots.release())
+        return True
+
+    def _persist(self, key, sha256, body, defer):
+        cache = self.response_cache
+        self._remember_body(key, body)
+        if not cache.enabled or len(body) + 64 > cache.limit:
+            return
+        if defer and self._background_cache(cache.write, key, sha256, body):
+            return
+        cache.write(key, sha256, body)
+
+    def prefetch_open(self, body):
+        # Invoked after sending a cached bundle. While the browser decodes it,
+        # promote its first-view disk entries without loading an NWB on a miss.
+        with self.lock:
+            view = vars(body).pop("followups", None)
+        if view is not None:
+            self._background_cache(self._read_followups, *view)
+
+    def _read_followups(self, source, sid, query):
+        for endpoint in ("behavior", "spiketrain", "table", "raster"):
+            args = {**query, "format": ["train"]} if endpoint == "raster" else query
+            self._read_body(self.response_cache.key(source, sid, endpoint, args))
+
+    def _reusable(self, loaded):
+        return all(Path(p).resolve() in self.response_cache.code for p in getattr(loaded, "code_paths", ()))
+
+    def _explorer_body(self, what, query, sid, source, validate, defer_write):
         cache = self.response_cache
         summary_key = cache.key(source, sid, "session", {})
         if what == "unit-notes":
@@ -306,7 +385,7 @@ class Application:
             with self.lock:
                 roster = self.recent_rosters.get(summary_key)
             if roster is None:
-                summary = cache.read(summary_key)
+                summary = self._read_body(summary_key)
                 if summary is None:
                     return self.explore(what, query)
                 roster = json.loads(gzip.decompress(summary))["units"]
@@ -317,16 +396,18 @@ class Application:
         if what == "open":
             # A fresh tab and a saved URL containing its resolved unit share
             # one large bundle. Only the small session summary is read twice.
-            summary = cache.read(summary_key)
+            summary = self._read_body(summary_key)
             if summary is not None:
                 summary = json.loads(gzip.decompress(summary))
                 query = self._open_query(summary, query)
                 self._remember_roster(summary_key, summary["units"])
         key = cache.key(source, sid, what, query)
-        body = cache.read(key)
+        body = self._read_body(key)
         if body is not None:
             validate()
-            return GzipBody(body)
+            if what == "open" and defer_write:
+                body.followups = (source, sid, {k: query[k] for k in cache.raster_parameters if k in query})
+            return body
 
         with self._session_lock(sid):
             cache.check_code()
@@ -335,26 +416,45 @@ class Application:
                 query = self._open_query(explorer.session_summary(loaded), query)
                 key = cache.key(source, sid, what, query)
             # Another client may have finished the same request while we waited.
-            body = cache.read(key)
+            body = self._read_body(key)
             if body is not None:
                 validate()
-                return GzipBody(body)
+                return body
             result = self._explore_loaded(loaded, what, query)
             sha256 = loaded.session.source_identity()["sha256"]
+            reusable = self._reusable(loaded)
+
+        # Explorer results are complete snapshots. Encoding and cache I/O
+        # do not need the mutable session lock.
+        parts = {}
+        if reusable and what == "open":
+            # The bundle and standalone parts use exactly the same JSON. Encode
+            # the large raster only once, keeping each gzip stream independent.
+            parts = {part: encoded(value) for part, value in result.items()}
+            chunks = [b"{"]
+            for name, data in parts.items():
+                chunks.extend((encoded(name), b":", data, b","))
+            chunks[-1] = b"}"
+            body = GzipBody.from_bytes(b"".join(chunks))
+            del chunks
+        elif isinstance(result, bytes):
+            body = GzipBody.from_bytes(result)
+        else:
             body = GzipBody.from_json(result)
-            validate()
-            # Future loaders may use extra preparation modules. Both RAM and
-            # disk reuse require every declared dependency in the fingerprint.
-            if any(Path(p).resolve() not in cache.code for p in getattr(loaded, "code_paths", ())):
-                body.reusable = False
-                return body
-            if what in ("open", "session"):
-                summary = result["summary"] if what == "open" else result
-                self._remember_roster(summary_key, summary["units"])
-            if what == "open" and cache.read(summary_key) is None:
-                cache.write(summary_key, sha256, GzipBody.from_json(result["summary"]))
-            cache.write(key, sha256, body)
+        validate()
+        if not reusable:
+            body.reusable = False
             return body
+        if what in ("open", "session"):
+            summary = result["summary"] if what == "open" else result
+            self._remember_roster(summary_key, summary["units"])
+        if what == "open":
+            for part, endpoint in (("summary", "session"), ("table", "table"), ("raster", "raster")):
+                part_key = cache.key(source, sid, endpoint, query)
+                if self._read_body(part_key) is None:
+                    self._persist(part_key, sha256, GzipBody.from_bytes(parts.pop(part)), False)
+        self._persist(key, sha256, body, defer_write and what != "open")
+        return body
 
     def _remember_roster(self, key, units):
         with self.lock:
@@ -377,6 +477,7 @@ class Application:
         return {**query, "alignment": [alignment], "unit": [unit]}
 
     def explore(self, what, query):
+        _validate_explorer_format(what, query)
         sid = query.get("session", [None])[0]
         if sid is None:
             raise ValueError("Missing query parameter 'session'.")
@@ -407,7 +508,8 @@ class Application:
             policy = one("policy", "verified_stable")
             if policy not in ("verified_stable", "all_complete"):
                 raise ValueError("policy must be verified_stable or all_complete")
-            return explorer.unit_raster(loaded, one("alignment"), unit, policy, one("lo"), one("hi"))
+            return explorer.unit_raster(loaded, one("alignment"), unit, policy, one("lo"), one("hi"),
+                                        train=query.get("format") == ["train"])
         if what == "spiketrain":
             try:
                 unit = int(one("unit"))
@@ -426,12 +528,11 @@ class Application:
             policy = one("policy", "verified_stable")
             if policy not in ("verified_stable", "all_complete"):
                 raise ValueError("policy must be verified_stable or all_complete")
-            return explorer_core.population_spans(loaded, one("alignment"), ids, policy)
+            return explorer.population_spans(loaded, one("alignment"), ids, policy)
         if what == "stability":
             return explorer.stability_masks(loaded)
         if what == "stable_roster":
-            from imitation_phys.explorer_core import select_stable_population
-            return select_stable_population(loaded)
+            return explorer.stable_roster(loaded)
         raise KeyError("Unknown explorer endpoint")
 
     def population_fit(self, request):
@@ -443,6 +544,28 @@ class Application:
         with self._session_lock(request.get("session_id")):
             loaded = self._loaded(request.get("session_id"))
             return explorer.population_probe(loaded, request)
+
+    def population_response(self, what, request):
+        sid = request.get("session_id")
+        guard = self._session_lock(sid)
+        cache = self.response_cache
+        source = cache.source(self.store, sid, self.labels_dir)
+        key = digest(encoded([cache.schema, source, sid, what, request]))
+        cache.check_code()
+        body = self._memory_body(key)
+        if body is None:
+            with guard:
+                loaded = self._loaded(sid, source)
+                compute = explorer.population_fit if what == "popfit" else explorer.population_probe
+                result = compute(loaded, request)
+                reusable = self._reusable(loaded)
+            body = GzipBody.from_json(result)
+            cache.check_code()
+            if reusable:
+                self._remember_body(key, body)
+        if source != cache.source(self.store, sid, self.labels_dir):
+            raise ValueError("Session source or labels changed. Reopen the session.")
+        return body
 
     def _findings(self):
         if self.findings is None:
@@ -501,6 +624,7 @@ class Application:
             raise KeyError(job_id)
 
     def close(self):
+        self.writer.shutdown(wait=True)
         self.executor.shutdown(wait=True, cancel_futures=True)
         self.preview_executor.shutdown(wait=True, cancel_futures=True)
 
@@ -815,7 +939,18 @@ def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=No
                     self._send({"version": __version__, "boot": BOOT_ID, "started": STARTED, "pid": os.getpid(),
                                 "code_changed": code_changed_since()})
                 elif url.path.startswith("/api/explorer/"):
-                    self._send(application.explorer_response(url.path.rsplit("/", 1)[1], parse_qs(url.query)))
+                    name = url.path.rsplit("/", 1)[1]
+                    query = {}
+                    for key, value in parse_qsl(url.query, keep_blank_values=True):
+                        if value or key == "format":
+                            query.setdefault(key, []).append(value)
+                    body = application.explorer_response(name, query, defer_write=True)
+                    if name == "raster" and query.get("format") == ["train"]:
+                        self._send(body, content_type="application/octet-stream")
+                    else:
+                        self._send(body)
+                        if name == "open" and getattr(body, "followups", None) is not None:
+                            application.prefetch_open(body)
                 elif url.path == "/api/findings":
                     self._send(application.list_findings())
                 elif url.path.startswith("/api/findings/"):
@@ -926,10 +1061,10 @@ def make_server(application, host="127.0.0.1", port=8765, token=None, tailnet=No
                     threading.Thread(target=self.server.shutdown, name="electro-restart", daemon=True).start()
                     return
                 if route == "/api/explorer/popfit":
-                    self._send(application.population_fit(request))
+                    self._send(application.population_response("popfit", request))
                     return
                 if route == "/api/explorer/popprobe":
-                    self._send(application.population_probe(request))
+                    self._send(application.population_response("popprobe", request))
                     return
                 self._send(application.submit(request), 202)
             except KeyError as exc:

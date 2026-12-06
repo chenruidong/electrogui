@@ -19,27 +19,31 @@ the sync-fit window, and a display window that, padded by the same fixed
 contains the event.  The browser applies the window part of that rule from
 the returned span, so moving the window never needs a server round trip.
 
-The rows, spans, time grid, rates and basis fit themselves live in
-:mod:`imitation_phys.explorer_core`, which the world-axis stages call to
-reproduce an exported population view; this module imports them.
+The world-axis stages reproduce these views using :mod:`imitation_phys.explorer_core`.
+The explorer shares its grid and basis fit and indexes its immutable rows and
+spikes for repeated interactive reads.
 """
 from __future__ import annotations
 
 import json
 import math
+import struct
 from collections import Counter, OrderedDict
+from functools import lru_cache
 from typing import Any, Mapping
 
 import numpy as np
 
-from imitation_phys.explorer_core import (GUARD_S, OUTCOMES, UNION_ALIGNMENTS, alignment_rows, checked_unit_ids,
-                                         eligible_spans, explorer_cache, fit_basis, grid, group_means, is_candidate,
-                                         row_rates)
+from imitation_phys.explorer_core import (GUARD_S, OUTCOMES, UNION_ALIGNMENTS, checked_unit_ids,
+                                         explorer_cache, fit_basis, grid, is_candidate)
 from imitation_phys.session_store import HIDDEN_EVENTS
 
 from .conditions import missing
+from .spike_bins import smooth_counts, sorted_spikes, spike_cache, window_bins
 
 MAX_WINDOW_S = 10.0    # analysis._validate_settings display limit
+_RASTER_CACHE_ROWS = 20_000
+_RASTER_CACHE_SPIKES = 500_000
 MAX_COMPONENTS = 50    # population fit; static/explorer.js MAX_NCOMP
 SPIKE_DECIMALS = 5     # 10 us; well below a 30 kHz sample
 SPIKE_TRAIN_TICK_S = 1e-4  # behavior timeline lane: far below one pixel at its tightest zoom
@@ -82,7 +86,136 @@ def alignment_counts(loaded: Any) -> dict[str, int]:
     return _event_index(loaded)[2]
 
 
+def _occurrences(loaded, event):
+    """Chronological, recording-valid rows shared by markers, tables and behavior."""
+    cache = explorer_cache(loaded).setdefault("occurrences", {})
+    if event not in cache:
+        by_event, outcomes, _ = _event_index(loaded)
+        if event in UNION_ALIGNMENTS:
+            source = (r for r in outcomes if r["event"] in UNION_ALIGNMENTS[event])
+        else:
+            source = by_event.get(event, ())
+        records = []
+        for row in source:
+            t = row.get("t")
+            if (row.get("trial") is None or not _finite(t) or row.get("within_ephys_recording", True) is False
+                    or row.get("within_sync_fit_window", True) is False):
+                continue
+            uid = row.get("object_uid")
+            records.append((float(t), row["trial"], None if missing(uid) else str(uid), row))
+        records.sort(key=lambda entry: entry[0])  # preserve source order at ties (marker contract)
+        cache[event] = records
+    return cache[event]
+
+
+def alignment_rows(loaded, alignment):
+    rows = explorer_cache(loaded).setdefault("rows", {})
+    if alignment not in rows:
+        if alignment not in UNION_ALIGNMENTS and alignment not in loaded.alignments:
+            raise KeyError(f"Unknown alignment: {alignment}")
+        complete = {t["id"] for t in loaded.trials if t.get("complete") is True}
+        picked = [r for _, trial, _, r in _occurrences(loaded, alignment) if trial in complete]
+        picked.sort(key=lambda r: (float(r["t"]), int(r.get("row_id", 0))))
+        rows[alignment] = picked
+    return rows[alignment]
+
+
+def eligible_spans(loaded, rows, eligible):
+    """The shared run rule, with one index of ordered trial IDs per session."""
+    cache = explorer_cache(loaded)
+    if "trial_order" not in cache:
+        def boundary(t, key):
+            return float(t[key]) if _finite(t.get(key)) else math.inf
+        ordered = sorted(loaded.trials, key=lambda t: (boundary(t, "start"), boundary(t, "stop")))
+        positions = {}
+        valid = []
+        for i, t in enumerate(ordered):
+            tid = t.get("id")
+            pos = positions.setdefault(tid, i)  # same first occurrence as list.index
+            if t.get("complete") is True and _finite(t.get("start")) and _finite(t.get("stop")):
+                valid.append((pos, tid, float(t["start"]), float(t["stop"])))
+        cache["trial_order"] = valid
+    results = cache.setdefault("eligible_spans", OrderedDict())
+    key = id(rows), frozenset(eligible), loaded.duration_s
+    if key in results:
+        results.move_to_end(key)
+        return results[key][1]
+    duration = float(loaded.duration_s or math.inf)
+    starts, stops = [], []
+    prior = None
+    for pos, tid, start, stop in cache["trial_order"]:
+        if tid not in eligible:
+            continue
+        if prior is not None and pos == prior + 1:
+            stops[-1] = max(stops[-1], min(duration, stop))
+        else:
+            starts.append(max(0., start))
+            stops.append(min(duration, stop))
+        prior = pos if tid is not None else None
+    times = [float(r["t"]) for r in rows]
+    indices = np.searchsorted(starts, np.asarray(times) + 1e-9, side="right") - 1
+    spans, status = [], []
+    for row, t, k in zip(rows, times, indices.tolist()):
+        if row.get("trial") not in eligible:
+            spans.append(None)
+            status.append(1)
+        elif k < 0 or not starts[k] - 1e-9 <= t <= stops[k] + 1e-9:
+            spans.append(None)
+            status.append(2)
+        else:
+            spans.append([round(starts[k] - t, 6), round(stops[k] - t, 6)])
+            status.append(0)
+    results[key] = rows, (spans, status)
+    if len(results) > 4:
+        results.popitem(last=False)
+    return spans, status
+
+
+def population_spans(loaded, alignment, unit_ids, policy):
+    ids = checked_unit_ids(loaded, unit_ids)
+    rows = alignment_rows(loaded, alignment)
+    eligible, provenance = loaded.eligibility(ids, policy)
+    spans, status = eligible_spans(loaded, rows, eligible)
+    return {"session_id": loaded.session_id, "alignment": alignment, "policy": policy, "unit_ids": ids,
+            "n": len(rows), "row_id": [int(r["row_id"]) for r in rows], "span": spans, "status": status,
+            "guard_s": GUARD_S, "common_trials": len(eligible),
+            "eligibility": {k: v for k, v in (provenance or {}).items() if k != "source"}}
+
+
 def _column(key: str, values: list, info: Mapping[str, Any], anchors: list[float]) -> dict | None:
+    # Ordinary NWB columns have homogeneous JSON scalar types. Classify
+    # each distinct field value once; retain the general mixed-type rules below.
+    types = set(map(type, values))
+    types.discard(type(None))
+    if not types:
+        return None
+    typ = info.get("type", "category")
+    if types == {bool}:
+        return {"kind": "cat", "levels": [False, True], "codes": list(map({False: 0, True: 1, None: -1}.get, values))}
+    if types == {str} and typ != "boolean":
+        distinct = set(values)
+        levels = sorted({v for v in values if v}, key=_natural)
+        if not levels or len(levels) > _MAX_LEVELS or len(levels) == len(distinct) == 1:
+            return None
+        indices = {v: i for i, v in enumerate(levels)}
+        indices.update({None: -1, "": -1})
+        return {"kind": "cat", "levels": levels, "codes": list(map(indices.get, values))}
+    if typ == "number" and types <= {float, int}:
+        relative = key.endswith("_t")
+        if relative:
+            data = [round(float(v) - a, 6) if v is not None and math.isfinite(v) else None
+                    for v, a in zip(values, anchors)]
+        else:
+            rounded = {v: round(float(v), 6) if v is not None and math.isfinite(v) else None for v in set(values)}
+            if len(set(rounded.values()) - {None}) < 2:
+                return None
+            if 0 in rounded:
+                data = [float(v) if v == 0 else rounded.get(v) for v in values]
+            else:
+                data = list(map(rounded.get, values))
+        if len(set(data) - {None}) < 2:
+            return None
+        return {"kind": "num", "data": data, "relative": relative}
     present = [v for v in values if not missing(v)]
     if not present:
         return None
@@ -106,6 +239,7 @@ def _column(key: str, values: list, info: Mapping[str, Any], anchors: list[float
     return {"kind": "cat", "levels": levels, "codes": codes}
 
 
+@lru_cache(maxsize=4096)
 def _natural(text: str):
     try:
         return (0, float(text), text)
@@ -122,9 +256,11 @@ def alignment_table(loaded: Any, alignment: str) -> dict:
     anchors = [float(r["t"]) for r in rows]
     trials = {t["id"]: t for t in loaded.trials}
     registry = {f["key"]: f for f in getattr(loaded, "fields", [])}
-    keys = sorted({k for r in rows for k in r} | set(registry))
+    keys = set(registry)
+    for row in rows:
+        keys.update(row)
     columns = []
-    for key in keys:
+    for key in sorted(keys):
         info = registry.get(key, {})
         if key in _SKIP or info.get("alias_of") or info.get("availability") == "unavailable":
             continue
@@ -165,7 +301,107 @@ def _window(value: Any, name: str) -> float:
     return number
 
 
-def unit_raster(loaded: Any, alignment: str, unit_id: int, policy: str, lo: float, hi: float) -> dict:
+def _raster_indices(state, rows, unit_id, spikes, lo, hi):
+    """One half-open selection shared by the JSON and binary representations."""
+    key = unit_id, lo, hi
+    previous = state.get("raster_indices")
+    if previous is not None and previous[0] is rows and previous[1] == key:
+        return previous[2]
+    anchors = np.array([float(r["t"]) for r in rows])
+    bounds = anchors, np.searchsorted(spikes, anchors + lo), np.searchsorted(spikes, anchors + hi)
+    if len(rows) <= _RASTER_CACHE_ROWS:
+        state["raster_indices"] = rows, key, bounds
+    return bounds
+
+
+def _raster_windows(state, rows, unit_id, spikes, lo, hi):
+    # Eligibility policy changes spans while the spike windows stay the same.
+    key = unit_id, lo, hi
+    previous = state.get("raster_windows")
+    prefix = previous[2] if previous is not None and previous[0] is rows and previous[1] == key else []
+    if len(prefix) == len(rows):
+        return prefix
+    anchors, starts, stops = _raster_indices(state, rows, unit_id, spikes, lo, hi)
+    # Round many short windows in one ufunc call, limiting the temporary
+    # working set even for high-rate units and overlapping event windows.
+    out_spikes = prefix.copy()
+    for pos in range(len(prefix), len(rows), 128):
+        a, b = starts[pos:pos + 128], stops[pos:pos + 128]
+        lengths = b - a
+        if lengths.sum() > 500_000:
+            out_spikes.extend(np.round(spikes[i:j] - t, SPIKE_DECIMALS).tolist()
+                              for i, j, t in zip(a, b, anchors[pos:]))
+            continue
+        ends = lengths.cumsum()
+        begin = ends - lengths
+        indexes = np.arange(lengths.sum()) + np.repeat(a - begin, lengths)
+        relative = np.round(spikes[indexes] - np.repeat(anchors[pos:pos + 128], lengths), SPIKE_DECIMALS).tolist()
+        out_spikes.extend(relative[i:j] for i, j in zip(begin.tolist(), ends.tolist()))
+    if not prefix:
+        # Keep the existing memory cap even on high-rate units. Cache complete
+        # rows up to the cap so exceeding it does not discard every window.
+        cumulative = np.cumsum(stops[:_RASTER_CACHE_ROWS] - starts[:_RASTER_CACHE_ROWS])
+        keep = int(np.searchsorted(cumulative, _RASTER_CACHE_SPIKES, side="right"))
+        state["raster_windows"] = rows, key, out_spikes if keep == len(rows) else out_spikes[:keep]
+    return out_spikes
+
+
+def _unit_packet(tag, meta, *parts):
+    header = json.dumps(meta, allow_nan=False, separators=(",", ":")).encode()
+    return b"".join((struct.pack("<4sI", tag, len(header)), header, bytes(-len(header) % 8), *parts))
+
+
+def _encode_unit_view(meta, spikes, bounds):
+    """Encode both published clocks, including half-open membership and rounding ties."""
+    anchors, starts, stops = bounds
+    meta.update(decimals=SPIKE_DECIMALS, tick_s=SPIKE_TRAIN_TICK_S)
+
+    def exact():
+        return _unit_packet(b"EGT1", meta, anchors.astype("<f8", copy=False).tobytes(),
+                            spikes.astype("<f8", copy=False).tobytes())
+
+    scale = 10 ** SPIKE_DECIMALS
+    if any(a.size and np.abs(a).max() * scale >= 2**51 for a in (anchors, spikes)):
+        return exact()
+    lo, hi = meta["window"]
+    # A -0.0 spike minus a +0.0 anchor retains its sign. The compact
+    # clock's strict-before index cannot distinguish the two signed zeros.
+    if lo <= 0 < hi and np.any(anchors == 0) and np.any(np.signbit(spikes[spikes == 0])):
+        return exact()
+    lengths = stops - starts
+    if lengths.sum() > 16 * max(1, len(spikes)):
+        return exact()  # Extreme overlap is cheaper as a shared double train.
+    ticks = np.floor(spikes * scale).astype(np.int64)
+    deltas = np.diff(ticks, prepend=ticks[:1])
+    if deltas.size and deltas.max() > np.iinfo(np.uint32).max:
+        return exact()
+    # A spike has a fractional fine tick in [0, 1); a nearest-tick
+    # anchor has a residual in [-1/2, 1/2]. Thus the rounded relative
+    # time is (spike_tick - anchor_tick) plus one bit. Compute that bit
+    # from the original doubles, including NumPy's ties-to-even rule.
+    anchor_ticks = np.floor(anchors * scale + 0.5).astype(np.int64)
+    packed = bytearray()
+    for a, n, t, anchor_tick in zip(starts, lengths, anchors, anchor_ticks):
+        relative = np.rint((spikes[a:a+n] - t) * scale).astype(np.int64)
+        correction = relative - (ticks[a:a+n] - anchor_tick)
+        if n and (correction.min() < 0 or correction.max() > 1):
+            return exact()  # Floating-point ties outside the one-bit envelope.
+        packed.extend(np.packbits(correction.astype(np.uint8), bitorder="little").tobytes())
+    lane_ratio = round(SPIKE_TRAIN_TICK_S * scale)
+    lane_delta = (ticks + lane_ratio // 2) // lane_ratio - np.rint(spikes / SPIKE_TRAIN_TICK_S).astype(np.int64)
+    if lane_delta.size and (lane_delta.min() < 0 or lane_delta.max() > 1):
+        return exact()
+    # Byte planes put the small, often zero high deltas together for gzip.
+    width = max(1, (int(deltas.max()).bit_length() + 7) // 8) if deltas.size else 1
+    planes = deltas.astype("<u4").view(np.uint8).reshape(-1, 4)[:, :width].T.tobytes()
+    clock = {"size": len(spikes), "first": int(ticks[0]) if len(ticks) else 0, "width": width,
+             "anchors": anchor_ticks.tolist(), "starts": starts.tolist(), "lengths": lengths.tolist(),
+             "before": np.searchsorted(spikes, anchors).tolist()}
+    return _unit_packet(b"EGT2", {**meta, "clock": clock}, planes,
+                        np.packbits(lane_delta.astype(np.uint8), bitorder="little").tobytes(), packed)
+
+
+def unit_raster(loaded: Any, alignment: str, unit_id: int, policy: str, lo: float, hi: float, *, train=False) -> dict | bytes:
     """Spike times in ``[t+lo, t+hi)`` for every table row, plus eligibility.
 
     ``span`` is the row's eligible run relative to its event, clipped to the
@@ -183,18 +419,23 @@ def unit_raster(loaded: Any, alignment: str, unit_id: int, policy: str, lo: floa
     rows = alignment_rows(loaded, alignment)
     eligible, provenance = loaded.eligibility([unit_id], policy)
     spans, status = eligible_spans(loaded, rows, set(eligible))
-    spikes = np.sort(np.asarray(loaded.spikes(unit_id), dtype=float))
-    anchors = np.array([float(r["t"]) for r in rows])
-    starts = np.searchsorted(spikes, anchors + lo, side="left")
-    stops = np.searchsorted(spikes, anchors + hi, side="left")
-    out_spikes = [np.round(spikes[a:b] - t, SPIKE_DECIMALS).tolist() for a, b, t in zip(starts, stops, anchors)]
+    state = spike_cache(loaded)
+    spikes = sorted_spikes(loaded, state, unit_id)
+    if len(spikes) and not (math.isfinite(spikes[0]) and math.isfinite(spikes[-1])):
+        spikes = spikes[np.searchsorted(spikes, -np.inf, side="right"):np.searchsorted(spikes, np.inf)]
     unit = next(u for u in loaded.units if int(u["id"]) == unit_id)
-    return {"session_id": loaded.session_id, "alignment": alignment, "unit": unit, "policy": policy,
+    meta = {"session_id": loaded.session_id, "alignment": alignment, "unit": unit, "policy": policy,
             "window": [lo, hi], "guard_s": GUARD_S, "n": len(rows), "row_id": [int(r["row_id"]) for r in rows],
-            "spikes": out_spikes, "span": spans, "status": status,
+            "spikes": None, "span": spans, "status": status,
             "status_labels": {"0": "eligible", "1": "trial not eligible under this policy", "2": "event outside an eligible run"},
             "eligible_trials": len(eligible),
             "eligibility": {k: v for k, v in (provenance or {}).items() if k != "source"}}
+    if train:
+        del meta["spikes"]
+        bounds = _raster_indices(state, rows, unit_id, spikes, lo, hi)
+        return _encode_unit_view(meta, spikes, bounds)
+    meta["spikes"] = _raster_windows(state, rows, unit_id, spikes, lo, hi)
+    return meta
 
 
 def spike_train(loaded: Any, unit_id: int) -> dict:
@@ -208,28 +449,30 @@ def spike_train(loaded: Any, unit_id: int) -> dict:
     if isinstance(unit_id, bool) or int(unit_id) not in {int(u["id"]) for u in loaded.units}:
         raise ValueError(f"Unknown unit ID: {unit_id!r}")
     unit_id = int(unit_id)
-    spikes = np.sort(np.asarray(loaded.spikes(unit_id), dtype=float))
+    loaded._check()
+    state = spike_cache(loaded)
+    if state.get("train_unit") == unit_id:
+        return state["train"]
+    spikes = sorted_spikes(loaded, state, unit_id)
     ticks = np.rint(spikes[np.isfinite(spikes)] / SPIKE_TRAIN_TICK_S).astype(np.int64)
     unit = next(u for u in loaded.units if int(u["id"]) == unit_id)
-    return {"session_id": loaded.session_id, "unit": unit, "n": int(len(ticks)), "tick_s": SPIKE_TRAIN_TICK_S,
+    train = {"session_id": loaded.session_id, "unit": unit, "n": int(len(ticks)), "tick_s": SPIKE_TRAIN_TICK_S,
             "dt": np.diff(ticks, prepend=0).tolist()}
+    if len(ticks) <= 1_000_000:
+        state.update(train_unit=unit_id, train=train)
+    return train
 
 
 def event_times(loaded: Any, event: str) -> dict:
     """All valid occurrences of one recorded event (or the outcome union)."""
     cache = explorer_cache(loaded).setdefault("events", {})
     if event not in cache:
-        by_event, outcomes, _ = _event_index(loaded)
-        known = by_event.keys() - HIDDEN_EVENTS
-        if event not in UNION_ALIGNMENTS and event not in known:
+        by_event, _, _ = _event_index(loaded)
+        if event not in UNION_ALIGNMENTS and (event not in by_event or event in HIDDEN_EVENTS):
             raise KeyError(f"Unknown event: {event}")
-        source = (r for r in outcomes if r["event"] in UNION_ALIGNMENTS[event]) if event in UNION_ALIGNMENTS else by_event[event]
-        rows = [r for r in source if r.get("trial") is not None and _finite(r.get("t"))
-                and r.get("within_ephys_recording", True) is not False and r.get("within_sync_fit_window", True) is not False]
-        rows.sort(key=lambda r: float(r["t"]))
-        cache[event] = {"event": event, "n": len(rows), "trial": [int(r["trial"]) for r in rows],
-                        "t": [round(float(r["t"]), 6) for r in rows],
-                        "object": [None if missing(r.get("object_uid")) else str(r.get("object_uid")) for r in rows]}
+        records = _occurrences(loaded, event)
+        cache[event] = {"event": event, "n": len(records), "trial": [int(r[1]) for r in records],
+                        "t": [round(r[0], 6) for r in records], "object": [r[2] for r in records]}
     return cache[event]
 
 
@@ -247,23 +490,17 @@ def behavior_timeline(loaded: Any) -> dict:
     if "behavior" in cache:
         return cache["behavior"]
 
-    def valid(r):
-        return (r.get("trial") is not None and _finite(r.get("t")) and not missing(r.get("object_uid"))
-                and r.get("within_ephys_recording", True) is not False and r.get("within_sync_fit_window", True) is not False)
-
-    onsets: dict = {}
-    by_event, outcomes, _ = _event_index(loaded)
-    for r in by_event.get("object_visible_onset", ()):
-        if valid(r):
-            key = (int(r["trial"]), str(r["object_uid"]))
-            onsets[key] = min(float(r["t"]), onsets.get(key, math.inf))
+    onsets = {}
+    for t, trial, uid, _ in _occurrences(loaded, "object_visible_onset"):
+        if uid is not None:
+            onsets.setdefault((int(trial), uid), t)
     objects, seen = [], set()
-    for r in sorted((r for r in outcomes if valid(r)), key=lambda r: (float(r["t"]), int(r["row_id"]))):
-        key = (int(r["trial"]), str(r["object_uid"]))
-        if key in seen:
-            continue
-        seen.add(key)
-        objects.append((key, r))
+    outcomes = _occurrences(loaded, "object_outcome")
+    for _, trial, uid, row in sorted(outcomes, key=lambda record: (record[0], int(record[3]["row_id"]))):
+        key = int(trial), uid
+        if uid is not None and key not in seen:
+            seen.add(key)
+            objects.append((key, row))
     trials = [t for t in loaded.trials if _finite(t.get("start")) and _finite(t.get("stop"))]
     trials.sort(key=lambda t: (float(t["start"]), int(t["id"])))
     text = lambda v: None if missing(v) else str(v)
@@ -310,19 +547,67 @@ def stability_masks(loaded: Any) -> dict:
     from imitation_phys.session_stability import get_session_stability
     loaded._check()
     stability = get_session_stability(loaded.session, cache_root=loaded.cache_dir)
+    cache = explorer_cache(loaded)
+    prior = cache.get("stability_masks")
+    if prior is not None and prior[0] is stability:
+        return prior[1]
     trials = sorted(int(t["id"]) for t in loaded.trials if t.get("complete") is True)
     index = {t: i for i, t in enumerate(trials)}
     pairs = getattr(stability, "stable_trials", {}) or {}
     masks = {}
     for unit in loaded.units:
-        bits = bytearray((len(trials) + 7) // 8)
-        for t in pairs.get(int(unit["id"]), ()):
-            i = index.get(int(t))
-            if i is not None:
-                bits[i >> 3] |= 1 << (i & 7)
-        masks[str(unit["id"])] = base64.b64encode(bytes(bits)).decode()
-    return {"session_id": loaded.session_id, "trials": trials, "units": masks, "cache_key": getattr(stability, "cache_key", None),
+        bits = np.zeros(len(trials), dtype=bool)
+        positions = [index[int(t)] for t in pairs.get(int(unit["id"]), ()) if int(t) in index]
+        bits[positions] = True
+        masks[str(unit["id"])] = base64.b64encode(np.packbits(bits, bitorder="little")).decode()
+    result = {"session_id": loaded.session_id, "trials": trials, "units": masks, "cache_key": getattr(stability, "cache_key", None),
             "bit_order": "trial i (index into trials) is bit (i & 7) of byte (i >> 3)"}
+    cache["stability_masks"] = stability, result
+    return result
+
+
+def stable_roster(loaded):
+    """The pipeline's greedy search, batching additions that preserve the shared mask."""
+    from imitation_phys.explorer_core import _provenance
+    from imitation_phys.session_stability import get_session_stability
+
+    loaded._check()
+    stability = get_session_stability(loaded.session, cache_root=loaded.cache_dir)
+    trials = sorted({int(t["id"]) for t in loaded.trials if t.get("complete") is True})
+    bits = {t: 1 << i for i, t in enumerate(trials)}
+    candidates = sorted({int(u["id"]) for u in loaded.units if str(u.get("quality", "")).strip().lower() in ("sua", "mua")})
+    pairs = getattr(stability, "stable_trials", {}) or {}
+    masks = {uid: sum(bits.get(int(t), 0) for t in pairs.get(uid, ())) for uid in candidates}
+
+    def grow(shared):
+        selected, remaining = [], candidates
+        while remaining:
+            # Every superset ties for maximal intersection, and every such
+            # addition increases coverage without changing the next intersection.
+            others = []
+            for uid in remaining:
+                if shared & masks[uid] == shared:
+                    selected.append(uid)
+                else:
+                    others.append(uid)
+            if not others:
+                break
+            best = max(others, key=lambda uid: (shared & masks[uid]).bit_count())
+            proposed = shared & masks[best]
+            if (len(selected) + 1) * proposed.bit_count() < len(selected) * shared.bit_count():
+                break
+            shared, remaining = proposed, others
+        return sorted(selected), shared
+
+    options = (grow(mask) for mask in set(masks.values()) if mask)
+    ids, shared = max(options, default=([], 0), key=lambda opt: (
+        len(opt[0]) * opt[1].bit_count(), opt[1].bit_count(), len(opt[0]), tuple(-u for u in opt[0])))
+    trial_ids = [t for i, t in enumerate(trials) if shared & (1 << i)]
+    return {"kind": "stable_selection", "session_id": loaded.session_id, "unit_ids": ids, "trial_ids": trial_ids,
+            "n_units": len(ids), "n_trials": len(trial_ids), "coverage": len(ids) * len(trial_ids),
+            "candidate_units": len(candidates), "candidate_unit_ids": candidates,
+            "method": "bounded multistart greedy shared-trial intersection heuristic; not guaranteed globally optimal",
+            "stability": _provenance(loaded, stability)}
 
 
 _FIT_FIELDS = ("unit_ids", "alignment", "policy", "method", "scaling", "weight", "components", "pre", "post", "bin", "sigma", "groups", "factors", "tdr_window", "world_coding", "fit_group_keys", "fit_split", "fit_trial_ids")
@@ -468,27 +753,41 @@ def population_fit(loaded: Any, request: Mapping[str, Any]) -> dict:
     groups, eligible, provenance, alignment, policy = inp["groups"], inp["eligible"], inp["provenance"], inp["alignment"], inp["policy"]
     train_members = inp["train_members"]
     train_flat = [r for picked in train_members for r in picked]
-    anchors = np.array([float(r["t"]) for r in train_flat])
-    def calculate_means(picks):
+    state = spike_cache(loaded)
+
+    def calculate_means(picks, used=None, bins=None, regression=None):
         rows = [r for picked in picks for r in picked]
-        a = np.array([float(r["t"]) for r in rows])
-        weights = np.zeros((len(picks), len(rows)))
+        anchors = np.array([float(r["t"]) for r in rows])
+        windows = window_bins(state, anchors, pre, bin_s, n, radius)
+        weights = np.zeros((len(rows), len(picks)))
         offset = 0
         for g, picked in enumerate(picks):
-            per_trial = Counter(r["trial"] for r in picked)
-            for j, r in enumerate(picked):
-                weights[g, offset + j] = (1.0 / len(picked) if weight == "event" else
-                                         1.0 / (len(per_trial) * per_trial[r["trial"]]))
+            if weight == "event":
+                weights[offset:offset + len(picked), g] = 1.0 / len(picked)
+            else:
+                per_trial = Counter(r["trial"] for r in picked)
+                weights[offset:offset + len(picked), g] = [1.0 / (len(per_trial) * per_trial[r["trial"]]) for r in picked]
             offset += len(picked)
         out = np.empty((len(picks), n, len(ids)))
+        if bins is not None:
+            # Smooth only the selected TDR bins, using the same half-open
+            # counts that supplied condition means. No event x time x unit cube.
+            from scipy.sparse import diags
+            kernel_matrix = diags(kernel, -np.arange(len(kernel)), shape=(n + 2 * radius, n),
+                                  format="csc")[:, bins].tocsr()
         for u, uid in enumerate(ids):
-            out[:, :, u] = group_means(np.sort(np.asarray(loaded.spikes(uid), dtype=float)), a, weights,
-                                       pre, bin_s, n, radius, kernel)
+            counts = windows.counts(uid, sorted_spikes(loaded, state, uid))
+            out[:, :, u] = smooth_counts((counts.T @ weights).T, n, bin_s, kernel)
+            if bins is not None:
+                counts_hz = counts[used].astype(float)
+                counts_hz.data /= bin_s
+                rates = (counts_hz @ kernel_matrix).toarray()
+                regression.add(u, rates, out[:, :, u].mean())
         return out
-    means = calculate_means(train_members)
+
     tdr = None
     if method == "tdr":
-        from .tdr import design, fit_axes
+        from .tdr import WindowRegression, design, fit_axes
         registry = {f["key"]: f for f in getattr(loaded, "fields", [])}
         X, used, described = design(train_flat, inp["factors"], registry, inp["world_coding"])
         if used.sum() * n * len(ids) > 60_000_000:
@@ -497,10 +796,9 @@ def population_fit(loaded: Any, request: Mapping[str, Any]) -> dict:
         bins = np.flatnonzero((times >= lo - 1e-9) & (times <= hi + 1e-9))
         if not len(bins):
             raise ValueError("The TDR window contains no time bin.")
-        used_anchors = anchors[used]
-        rates = np.stack([row_rates(np.sort(np.asarray(loaded.spikes(uid), dtype=float)), used_anchors, pre, bin_s, n, radius, kernel)[:, bins]
-                          for uid in ids], axis=2)
-        fit = fit_axes(means, ids, rates, X, described, bins, scaling, world_coding=inp["world_coding"])
+        regression = WindowRegression(X, len(bins), len(ids))
+        means = calculate_means(train_members, used, bins, regression)
+        fit = fit_axes(means, ids, regression, X, described, bins, scaling, world_coding=inp["world_coding"])
         tdr = fit["tdr"]
         tdr.update(window=[lo, hi], bins=[int(bins[0]), int(bins[-1])], events_without_factor=int((~used).sum()),
                    factor_keys=list(inp["factors"]), world_coding=inp["world_coding"])
@@ -511,6 +809,7 @@ def population_fit(loaded: Any, request: Mapping[str, Any]) -> dict:
         single, cumulative = fit["component_r2"], fit["cumulative_r2"]
         x = fit["x"]
     else:
+        means = calculate_means(train_members)
         fit = fit_basis(means, ids, method, scaling, components)
         coords, loadings = np.array(fit["coordinates"], dtype=float), np.array(fit["loadings"], dtype=float)
         # The transform is linear: coords = x @ P + b, with x the centred/scaled rates.
@@ -623,27 +922,45 @@ def population_probe(loaded: Any, request: Mapping[str, Any]) -> dict:
         probe_bins.append((t, min(n - 1, max(0, int(math.floor((t - pre) / bin_s + 1e-9))))))
     flat, members = inp["flat"], inp["members"]
     anchors = np.array([float(r["t"]) for r in flat])
-    spikes = {uid: np.sort(np.asarray(loaded.spikes(uid), dtype=float)) for uid in op["active_ids"]}
+    state = spike_cache(loaded)
+    windows = window_bins(state, anchors, pre, bin_s, n, radius)
+    # Every requested point is a linear combination of the same padded counts.
+    # One sparse multiply per unit evaluates all requested times at once.
+    kernels = np.zeros((n + 2 * radius, len(probe_bins)))
+    for k, (_, j) in enumerate(probe_bins):
+        kernels[j:j + len(kernel), k] = kernel
+    group_rows = []
+    offset = 0
+    for picked in members:
+        where = slice(offset, offset + len(picked))
+        offset += len(picked)
+        if inp["weight"] == "trial":
+            trial_ids = [int(r["trial"]) for r in picked]
+            order = dict.fromkeys(trial_ids)
+            index = {t: i for i, t in enumerate(order)}
+            inverse = np.array([index[t] for t in trial_ids])
+            group_rows.append((where, list(order), inverse, np.bincount(inverse)[:, None]))
+        else:
+            group_rows.append((where, [int(r["row_id"]) for r in picked], None, None))
+    # Bound the working set for large rosters or up to twelve probes.
+    block_size = max(1, 2_000_000 // (len(flat) * len(op["active_ids"])))
     out = []
-    for t, j in probe_bins:
-        # Padded bins j..j+2r of the fit's grid feed the smoothed rate at bin j.
-        edges = pre + (j - radius + np.arange(2 * radius + 2)) * bin_s
-        x = np.empty((len(flat), len(op["active_ids"])))
+    for start in range(0, len(probe_bins), block_size):
+        subset = probe_bins[start:start + block_size]
+        basis = np.ascontiguousarray(kernels[:, start:start + len(subset)])
+        rates = np.empty((len(subset), len(flat), len(op["active_ids"])))
         for u, uid in enumerate(op["active_ids"]):
-            counts = np.diff(np.searchsorted(spikes[uid], anchors[:, None] + edges[None, :], side="left"), axis=1)
-            x[:, u] = counts @ kernel / bin_s
-        groups, offset = [], 0
-        for spec, picked in zip(inp["groups"], members):
-            block = x[offset:offset + len(picked)]
-            offset += len(picked)
-            if inp["weight"] == "trial":
-                order = list(dict.fromkeys(r["trial"] for r in picked))
-                block = np.array([block[[k for k, r in enumerate(picked) if r["trial"] == tid]].mean(axis=0) for tid in order])
-                ids = [int(tid) for tid in order]
-            else:
-                ids = [int(r["row_id"]) for r in picked]
-            z = ((block - op["center"]) / op["scale"]) @ op["operator"] + op["offset"]
-            groups.append({"key": spec.get("key"), "ids": ids, "points": np.round(z, 5).tolist()})
-        out.append({"t": t, "bin_index": j, "bin_centre": round(float(inp["times"][j]), 6), "groups": groups})
+            rates[:, :, u] = (windows.counts(uid, sorted_spikes(loaded, state, uid)) @ basis).T / bin_s
+        for (t, j), x in zip(subset, rates):
+            groups = []
+            for spec, (where, ids, inverse, sizes) in zip(inp["groups"], group_rows):
+                block = x[where]
+                if inverse is not None:
+                    sums = np.zeros((len(ids), block.shape[1]))
+                    np.add.at(sums, inverse, block)
+                    block = sums / sizes
+                z = ((block - op["center"]) / op["scale"]) @ op["operator"] + op["offset"]
+                groups.append({"key": spec.get("key"), "ids": ids, "points": np.round(z, 5).tolist()})
+            out.append({"t": t, "bin_index": j, "bin_centre": round(float(inp["times"][j]), 6), "groups": groups})
     return {"kind": "population_probe", "unit": inp["weight"], "probes": out,
             "note": "centroid of each group's points equals its trajectory point at that bin"}
