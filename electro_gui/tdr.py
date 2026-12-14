@@ -102,6 +102,25 @@ def axis_name(label):
     return re.sub(r"\s+", " ", str(label)).strip()
 
 
+class WindowRegression:
+    """Per-bin regression statistics accumulated one neuron's events at a time."""
+    def __init__(self, X, n_bins, n_units):
+        self.X = X
+        self.inverse = np.linalg.pinv(X, rcond=np.finfo(float).eps * max(X.shape))
+        self.beta = np.empty((X.shape[1], n_bins, n_units))
+        self.total = np.empty((n_bins, n_units))
+        self.residual = np.empty((n_bins, n_units))
+
+    def add(self, unit, rates, center):
+        response = rates - center
+        beta = self.inverse @ response
+        self.beta[:, :, unit] = beta
+        residual = response - self.X @ beta
+        self.residual[:, unit] = np.einsum("ij,ij->j", residual, residual)
+        response -= response.mean(axis=0)
+        self.total[:, unit] = np.einsum("ij,ij->j", response, response)
+
+
 def fit_axes(means, ids, rates, X, described, bins, scaling, dims=DENOISE_DIMS, world_coding="linear"):
     """Axes, coordinates and diagnostics.
 
@@ -120,17 +139,22 @@ def fit_axes(means, ids, rates, X, described, bins, scaling, dims=DENOISE_DIMS, 
         raise ValueError(f"Only {len(active_ids)} nonconstant units support this selection; TDR needs at least one per factor.")
     scale = std[varying] if scaling == "zscore" else np.ones(varying.sum())
     x = (raw[:, varying] - center[varying]) / scale
-    rz = (rates[:, :, varying] - center[varying]) / scale
-    n_rows, n_win, n_act = rz.shape
-    beta = np.linalg.lstsq(X, rz.reshape(n_rows, -1), rcond=None)[0].reshape(X.shape[1], n_win, n_act)
-    fitted = np.tensordot(X, beta, axes=(1, 0))
-    tot = ((rz - rz.mean(axis=0)) ** 2).sum(axis=(0, 2))
-    r2_t = 1 - ((rz - fitted) ** 2).sum(axis=(0, 2)) / np.where(tot > 0, tot, 1)
+    n_rows, n_act = len(X), len(active_ids)
+    if isinstance(rates, WindowRegression):
+        regression = rates
+    else:
+        regression = WindowRegression(X, len(bins), len(ids))
+        for u in np.flatnonzero(varying):
+            regression.add(u, rates[:, :, u], center[u])
+    beta = regression.beta[:, :, varying] / scale
+    total_t = (regression.total[:, varying] / scale**2).sum(axis=1)
+    residual_t = (regression.residual[:, varying] / scale**2).sum(axis=1)
+    r2_t = 1 - residual_t / np.where(total_t > 0, total_t, 1)
 
     xc = x - x.mean(axis=0)
-    rank = int(np.linalg.matrix_rank(xc))
+    _, singular, vt = np.linalg.svd(xc, full_matrices=False)
+    rank = int(np.sum(singular > singular[0] * max(xc.shape) * np.finfo(singular.dtype).eps))
     npc = max(1, min(dims, rank, n_act))
-    _, _, vt = np.linalg.svd(xc, full_matrices=False)
     basis = vt[:npc].T
     denoise = basis @ basis.T
 

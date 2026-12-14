@@ -18,6 +18,7 @@ from tempfile import NamedTemporaryFile
 
 from imitation_phys.derived_cache import runtime_versions
 from imitation_phys.events import resolve_imitation_repo
+from imitation_phys.session_store import SessionStore
 
 
 def signature(path):
@@ -84,32 +85,73 @@ class ExplorerCache:
     max_entries = 512
     raster_parameters = ("alignment", "unit", "policy", "lo", "hi")
     parameters = {
-        "open": raster_parameters, "raster": raster_parameters, "session": (),
+        "open": raster_parameters, "raster": (*raster_parameters, "format"), "session": (),
+        "stability": (), "stable_roster": (), "popspans": ("alignment", "units", "policy"),
         "table": ("alignment",), "events": ("event",), "behavior": (), "spiketrain": ("unit",),
     }
 
     def __init__(self, cache_dir, packages):
         self.packages = tuple(packages)
-        self.code = code_files(self.packages)
+        self.directories = self._directories()
+        self.package_files = {p for root in self.packages for p in Path(root).rglob("*.py")}
+        self.code = {p: signature(p) for p in self.package_files | task_code()}
         fingerprint = [(str(p), hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(self.code)]
         if self.code != code_files(self.packages):
             raise ValueError("Explorer code changed during startup. Restart the server.")
+        self.catalog_paths = {}
         self.schema = digest(encoded([1, fingerprint, runtime_versions()])).hex()
         parent = Path(cache_dir).resolve()
         self.root = parent / "explorer_cache"
         self.enabled = not self.root.is_relative_to(self.packages[0].parent) and not self.root.is_symlink()
 
+    def _directories(self):
+        directories = (Path(directory) for root in self.packages for directory, _, _ in os.walk(root))
+        return {path: signature(path) for path in directories}
+
     def check_code(self):
-        current = code_files(self.packages)
+        # A file edit changes its signature. An addition/removal changes the
+        # containing directory, including when a whole new subtree appears.
+        directories = self.directories
+        try:
+            if any(signature(p) != stamp for p, stamp in directories.items()):
+                # Snapshot directories before discovery so a concurrent addition
+                # is either seen by the walk or detected by the next check.
+                directories = self._directories()
+                package_files = {p for root in self.packages for p in Path(root).rglob("*.py")}
+            else:
+                package_files = self.package_files
+            current = {p: signature(p) for p in package_files | task_code()}
+        except FileNotFoundError:
+            current = code_files(self.packages)
         if current != self.code:
             changed = sorted(p for p in current.keys() | self.code.keys() if current.get(p) != self.code.get(p))
             names = ", ".join("/".join(p.parts[-2:]) for p in changed[:3]) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "")
             raise ValueError(f"Explorer code changed ({names}). Restart the server (⋯ menu, Restart server) "
                              "before loading results.")
+        self.directories = directories
 
-    @staticmethod
-    def source(store, sid, labels_dir):
-        path = next((Path(x["path"]) for x in store.catalog() if x["id"] == sid), None)
+    def source(self, store, sid, labels_dir):
+        path = None
+        # Use the catalog to admit a session. On later hits inspect just the
+        # candidates for that ID, preserving explicit-file and root priority
+        # and following symlink retargets. Custom catalogs remain authoritative.
+        admitted = self.catalog_paths.get(sid) if type(store) is SessionStore else None
+        if admitted is not None:
+            explicit = store.session_files.get(sid)
+            candidates = ([explicit] if explicit is not None else
+                          [root / sid / "analysis" / "nwb" / (sid + "_session.nwb") for root in store.roots])
+            for candidate in candidates:
+                if os.path.lexists(candidate):
+                    # Any precedence or target change goes back through the full
+                    # catalog (including its filename and hidden-file guards).
+                    if (candidate.name == sid + "_session.nwb" and candidate.is_file()
+                            and candidate.resolve() == admitted):
+                        path = admitted
+                    break
+        if path is None:
+            path = next((Path(x["path"]) for x in store.catalog() if x["id"] == sid), None)
+            if path is not None and type(store) is SessionStore and Path(sid).name == sid and not sid.startswith("."):
+                self.catalog_paths[sid] = path
         if path is None:
             raise KeyError(f"unknown session {sid}")
         labels = []
@@ -138,10 +180,13 @@ class ExplorerCache:
             record = path.read_bytes()
             # Check the body, its verified source SHA and its binding to this
             # request together, including when a file is copied to a wrong key.
-            if len(record) < 65 or digest(key + record[32:]) != record[:32]:
+            data = memoryview(record)
+            hasher = hashlib.sha256(key)
+            hasher.update(data[32:])
+            if len(record) < 65 or hasher.digest() != data[:32]:
                 return None
             os.utime(path, None)
-            return record[64:]
+            return GzipBody(data[64:])
         except OSError:
             return None
 
@@ -151,8 +196,10 @@ class ExplorerCache:
         source = bytes.fromhex(sha256)
         if len(source) != 32:
             raise ValueError("Missing verified NWB SHA256")
-        record = source + body
-        record = digest(key + record) + record
+        hasher = hashlib.sha256(key)
+        hasher.update(source)
+        hasher.update(body)
+        record_size = 64 + len(body)
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             with (self.root / ".lock").open("a+b") as lock:
@@ -163,7 +210,7 @@ class ExplorerCache:
                 # Reserve space for the temporary file as well as existing files.
                 # Small files consume at least one filesystem allocation unit.
                 block = os.statvfs(self.root).f_frsize or 4096
-                reserve = (len(record) + block - 1) // block * block
+                reserve = (record_size + block - 1) // block * block
                 if reserve > self.limit:
                     return
                 size = sum(max(st.st_blocks * 512, st.st_size) for st, _ in entries)
@@ -174,7 +221,8 @@ class ExplorerCache:
                     size -= max(st.st_blocks * 512, st.st_size)
                 with NamedTemporaryFile(dir=self.root, prefix=".writing-", delete=False) as tmp:
                     try:
-                        tmp.write(record)
+                        tmp.write(hasher.digest() + source)
+                        tmp.write(body)
                         tmp.flush()
                         os.replace(tmp.name, destination)
                     finally:
@@ -189,4 +237,8 @@ class GzipBody(bytes):
 
     @classmethod
     def from_json(cls, value):
-        return cls(gzip.compress(encoded(value), compresslevel=2, mtime=0))
+        return cls.from_bytes(encoded(value))
+
+    @classmethod
+    def from_bytes(cls, data):
+        return cls(gzip.compress(data, compresslevel=2, mtime=0))

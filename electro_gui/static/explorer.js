@@ -91,7 +91,16 @@
     return '#' + a.map((v, i) => Math.round(v + (b[i] - v) * amount).toString(16).padStart(2, '0')).join('');
   }
   const isDark = () => document.documentElement.dataset.theme === 'dark';
-  const figVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  let figureColors;
+  function figVar(name) {
+    if (!figureColors) {
+      const style = getComputedStyle(document.documentElement);
+      figureColors = {};
+      for (const key of ['--fig-ink', '--fig-muted', '--fig-grid', '--fig-axis', '--fig-window', '--fig-bg', '--accent'])
+        figureColors[key] = style.getPropertyValue(key).trim();
+    }
+    return figureColors[name];
+  }
   function paint(hex) {
     if (hex === INK) return figVar('--fig-ink');
     return isDark() ? mix(hex, '#ffffff', 0.18) : hex;
@@ -239,14 +248,14 @@
   // ------------------------------------------------------------- network
   let busyCount = 0;
   function busy(delta) { busyCount = Math.max(0, busyCount + delta); $('busy').hidden = busyCount === 0; }
-  async function getJSON(path, options) {
-    busy(1);
+  async function getJSON(path, options, background = false) {
+    if (!background) busy(1);
     try {
       const response = await fetch(path, options);
       const body = await response.json().catch(() => ({error: `HTTP ${response.status}`}));
       if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
       return body;
-    } finally { busy(-1); }
+    } finally { if (!background) busy(-1); }
   }
   const query = obj => Object.entries(obj).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
   function once(key, factory) {
@@ -260,16 +269,122 @@
   }
   function rasterCovers(r) { return r && r.lo <= S.win[0] - PAD + 1e-9 && r.hi >= S.win[1] + PAD - 1e-9; }
 
+  function cachePut(cache, key, value, limit) {
+    cache.delete(key); cache.set(key, value);
+    if (cache.size > limit) cache.delete(cache.keys().next().value);
+  }
+  function cacheGet(cache, key) {
+    const hit = cache.get(key);
+    if (hit) { cache.delete(key); cache.set(key, hit); }
+    return hit;
+  }
+
+  // Foreground and speculative reads share one request per exact unit/window. A cancelled
+  // response is discarded even on browsers without AbortController or after JSON parsing starts.
+  const assetReads = new Map();
+  let prediction = null;
+  function cancelRead(map, key) {
+    const read = map.get(key);
+    if (read) { map.delete(key); read.controller?.abort(); }
+  }
+  function unitAsset(kind, unit) {
+    const sid = S.session, align = S.align, policy = S.policy, [lo, hi] = fetchWindow();
+    const raster = kind === 'raster', cacheKey = raster ? `${unit}|${align}|${policy}` : unit;
+    const rows = D.summary?.alignments?.find(a => a.key === align)?.n || 0;
+    const withTrain = raster && typeof C.decodeUnitView === 'function' &&
+      ((S.bt && !D.trains.has(unit)) || (D.summary?.duration_s > 0 && rows * (hi - lo) >= D.summary.duration_s / 2));
+    const queryArgs = raster
+      ? {session: sid, alignment: align, unit, policy, lo, hi, ...(withTrain ? {format: 'train'} : {})}
+      : {session: sid, unit};
+    const path = `/api/explorer/${kind}?${query(queryArgs)}`;
+    return {path, unit, raster, withTrain, token: D.sessionToken,
+      cached: () => raster ? rasterCovers(cacheGet(D.rasters, cacheKey)) : !!cacheGet(D.trains, unit)};
+  }
+  function readAsset(asset, background = false) {
+    if (asset.cached()) return Promise.resolve();
+    const {path, unit, raster, withTrain, token} = asset;
+    const pending = assetReads.get(path);
+    if (pending) { if (!background) pending.background = false; return pending.promise; }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const read = {controller, background};
+    assetReads.set(path, read);
+    const fetchOne = async () => {
+      if (!background) busy(1);
+      try {
+        const response = await fetch(path, {signal: controller?.signal, priority: background ? 'low' : 'auto'});
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({error: `HTTP ${response.status}`}));
+          throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        if (withTrain && response.headers?.get('content-type')?.startsWith('application/octet-stream')) {
+          const buffer = await response.arrayBuffer();
+          if (token !== D.sessionToken || assetReads.get(path) !== read) return;
+          const {raster: raw, train} = C.decodeUnitView(buffer);
+          D.trainErrors.delete(unit);
+          cachePut(D.trains, unit, train, 32);
+          if (unit === S.unit && raw.alignment === S.align && raw.policy === S.policy &&
+              !rasterCovers({lo: raw.window[0], hi: raw.window[1]})) return;
+          rememberRaster(raw);
+          return;
+        }
+        const raw = await response.json();
+        if (token !== D.sessionToken || assetReads.get(path) !== read) return;
+        if (raster) {
+          if (unit === S.unit && raw.alignment === S.align && raw.policy === S.policy &&
+              !rasterCovers({lo: raw.window[0], hi: raw.window[1]})) return;
+          rememberRaster(raw);
+        } else {
+          D.trainErrors.delete(unit);
+          cachePut(D.trains, unit, C.decodeSpikeTrain(raw), 32);
+        }
+      } finally { if (!background) busy(-1); }
+    };
+    read.promise = fetchOne().catch(error => {
+      if (assetReads.get(path) === read && token === D.sessionToken) throw error;
+    }).finally(() => { if (assetReads.get(path) === read) assetReads.delete(path); });
+    return read.promise;
+  }
+  function resetPrediction() {
+    prediction = null;
+    for (const path of assetReads.keys()) cancelRead(assetReads, path);
+  }
+  function prefetchUnits() {
+    const key = JSON.stringify([D.sessionToken, S.unit, S.align, S.policy, fetchWindow(), S.bt, S.unitStep,
+      S.unitQ, S.unitArea, S.unitNoted, S.unitStep === 'roster' && S.roster]);
+    if (prediction?.key === key && prediction.notes === D.unitNotes && prediction.order === D.navOrder) return;
+    if (prediction && prediction.key !== key) {
+      for (const [path, read] of assetReads) if (read.background) cancelRead(assetReads, path);
+    }
+    const plan = prediction = {key, notes: D.unitNotes, order: D.navOrder};
+    const run = async () => {
+      if (prediction !== plan || S.mode !== 'raster') return;
+      const list = unitList(), pos = list.findIndex(u => u.id === S.unit);
+      if (pos < 0) return;
+      const targets = new Set([1, -1, 2].map(d => list[(pos + d + list.length) % list.length].id));
+      targets.delete(S.unit);
+      for (const unit of targets) {
+        if (prediction !== plan || S.mode !== 'raster') return;
+        try { await readAsset(unitAsset('raster', unit), true); } catch { /* foreground retries on demand */ }
+        if (prediction !== plan || S.mode !== 'raster') return;
+        if (S.bt && !D.trains.has(unit)) {
+          try { await readAsset(unitAsset('spiketrain', unit), true); } catch { /* foreground retries on demand */ }
+        }
+      }
+    };
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(run, {timeout: 400});
+    else setTimeout(run, 60);
+  }
+
   function rememberRaster(raw) {
     const [lo, hi] = raw.window;
-    raw.spikesT = raw.spikes.map(a => Float64Array.from(a));
+    if (!raw.spikesT) raw.spikesT = raw.spikes.map(a => Float64Array.from(a));
     delete raw.spikes;
-    D.rasters.set(`${raw.unit.id}|${raw.alignment}|${raw.policy}`, {lo, hi, data: raw});
-    if (D.rasters.size > 8) D.rasters.delete(D.rasters.keys().next().value);
+    cachePut(D.rasters, `${raw.unit.id}|${raw.alignment}|${raw.policy}`, {lo, hi, data: raw}, 48);
   }
 
   async function ensureData(opening = false) {
     if (!D.summary || S.unit === null) return;
+    if (S.mode !== 'population' && populationReads.size) cancelPopulationReads();
     const sid = D.summary.session_id, token = D.sessionToken;
     const jobs = [], timeline = [];
     const align = S.align;
@@ -279,7 +394,11 @@
         if (token === D.sessionToken) D.tables.set(align, C.prepareTable(raw));
       }));
     }
-    const key = rasterKey();
+    const rasterRead = unitAsset('raster', S.unit), trainRead = unitAsset('spiketrain', S.unit);
+    prediction = null;
+    for (const path of assetReads.keys())
+      if (S.mode !== 'raster' || (path !== rasterRead.path && (!S.bt || path !== trainRead.path))) cancelRead(assetReads, path);
+    let rasterPromise = null;
     if (S.mode === 'population') {
       if (!D.stab) {
         jobs.push(once('stab', async () => {
@@ -297,14 +416,9 @@
           if (D.popspans.size > 8) D.popspans.delete(D.popspans.keys().next().value);
         }));
       }
-    } else if (!rasterCovers(D.rasters.get(key))) {
-      const [lo, hi] = fetchWindow();
-      const unit = S.unit, policy = S.policy;
-      jobs.push(once(`r|${key}|${lo}|${hi}`, async () => {
-        const raw = await getJSON(`/api/explorer/raster?${query({session: sid, alignment: align, unit, policy, lo, hi})}`);
-        if (token !== D.sessionToken) return;
-        rememberRaster(raw);
-      }));
+    } else if (!rasterRead.cached()) {
+      rasterPromise = readAsset(rasterRead);
+      jobs.push(rasterPromise);
     }
     if (S.mode === 'raster' && S.bt && !D.behavior && !D.behaviorError) {
       timeline.push(once('behavior', async () => {
@@ -317,17 +431,16 @@
         }
       }));
     }
-    if (S.mode === 'raster' && S.bt && !D.trains.has(S.unit) && !D.trainErrors.has(S.unit)) {
+    if (S.mode === 'raster' && S.bt && !trainRead.cached() && !D.trainErrors.has(S.unit)) {
       const unit = S.unit;
-      timeline.push(once(`s|${unit}`, async () => {
-        try {
-          const raw = await getJSON(`/api/explorer/spiketrain?${query({session: sid, unit})}`);
-          if (token !== D.sessionToken) return;
-          D.trains.set(unit, C.decodeSpikeTrain(raw));
-          if (D.trains.size > 6) D.trains.delete(D.trains.keys().next().value);
-        } catch (e) {
-          if (token === D.sessionToken) D.trainErrors.set(unit, e.message);   // shown in the lane, not retried
+      timeline.push((async () => {
+        if (rasterPromise && rasterRead.withTrain) {
+          await rasterPromise.catch(() => {});
+          if (token !== D.sessionToken || D.trains.has(unit)) return;
         }
+        await readAsset(trainRead);
+      })().catch(e => {
+        if (token === D.sessionToken && S.unit === unit) D.trainErrors.set(unit, e.message);
       }));
     }
     for (const m of S.markers) for (const e of [m.e, m.end]) {
@@ -338,7 +451,8 @@
       }));
     }
     async function ready(requests, timelineOnly = false) {
-      if (timelineOnly && !requests.length) return;
+      // changed() already synchronized controls and scheduled a render for cache hits.
+      if (!requests.length && (timelineOnly || !opening)) return;
       const results = await Promise.allSettled(requests);
       if (token !== D.sessionToken) return;
       const failed = results.find(r => r.status === 'rejected');
@@ -356,10 +470,12 @@
   }
 
   async function selectSession(sid) {
+    resetPrediction(); cancelPopulationReads();
     const token = ++D.sessionToken;
     if (S.session !== sid) S.pin = null;   // trial IDs belong to one session
     S.session = sid;
     refreshRV();
+    D.selection = null; D.curves = null; D.unitViews = new Map(); D.rasterScreen = null; D.behaviorOverview = null;
     D.summary = null; D.tables.clear(); D.rasters.clear(); D.events.clear(); D.model = null;
     D.unitNotes = null; D.unitNotesError = null; ++D.unitNotesRequest;
     D.popspans.clear(); D.stab = null; D.fits.clear(); D.fitErrors.clear(); D.heatCache.clear(); D.popFit = null; D.popLayout = null; D.popModelKey = null; D.navOrder = null; stopPlay();
@@ -428,13 +544,87 @@
 
   function buildModel() {
     const T = D.tables.get(S.align);
-    const R = D.rasters.get(rasterKey());
+    const R = cacheGet(D.rasters, rasterKey());
     if (!T || !rasterCovers(R) || R.data.n !== T.n) return null;
     const raster = R.data;
     if (yokeWanted() && !D.behavior && !D.behaviorError) return null;   // the yoked trials come from the timeline
     const yoke = yokeRange();
     const [pre, post] = S.win;
     clampCw();
+    const markerSources = S.markers.flatMap(m => [D.events.get(m.e), D.events.get(m.end)]);
+    const key = JSON.stringify([pre, post, S.filters, S.color, S.style, S.panel, S.qbins, S.markers,
+      S.sort, S.dir, S.sort === 'count' && S.cw, S.hidden, S.gstyle, isDark(), yoke?.key]);
+    let M = D.selection;
+    if (M && M.raster !== raster) {
+      // Keep the displayed summaries when stepping away. Large raw bin matrices
+      // and per-row curves belong only to the actively explored unit.
+      const views = D.unitViews || (D.unitViews = new Map());
+      const cache = D.curves, summary = cache?.selection === M && cache.summaries.get(cache.displayed);
+      if (summary && summary.grid.n * (1 + 2 * M.visible.length) <= 5e5) {
+        cachePut(views, M.raster, {model: M, key: cache.displayed, summary}, 3);
+      }
+      const previous = views.get(raster);
+      views.delete(raster);
+      M = D.selection = previous?.model || null;
+      D.curves = previous ? {raster, selection: M, summaries: new Map([[previous.key, previous.summary]])} : null;
+    }
+    if (!M || M.T !== T || M.raster !== raster || M.key !== key || markerSources.some((v, i) => v !== M.sources[i])) {
+      M = D.selection = rasterSelection(T, raster, pre, post, yoke);
+      M.key = key; M.sources = markerSources;
+    }
+    const {visible, spikes} = M;
+    const curveKey = `${pre}|${post}|${S.bin}|${S.sigma}`;
+    const summaryKey = curveKey + '|' + S.weight;
+    // One owner for all spike-derived curves and summaries. Dropping the curve cache
+    // forces a real cold PSTH computation, even when the selection and canvas survive.
+    if (D.curves?.raster !== raster) D.curves = {raster};
+    const cache = D.curves;
+    if (cache.selection !== M) { cache.selection = M; cache.summaries = new Map(); }
+    let summary = cache.summaries.get(summaryKey);
+    if (!summary) {
+      const grid = C.psthGrid(pre, post, S.bin, S.sigma);
+      if (cache.key !== curveKey) { cache.key = curveKey; cache.rows = []; }
+      const curves = cache.rows;
+      const binKey = `${pre}|${post}|${S.bin}`;
+      const sameBinning = cache.binKey === binKey;
+      if (!sameBinning) { cache.binKey = binKey; cache.bins = []; }
+      const raw = cache.bins;
+      const cacheBins = sameBinning && (grid.n + 2 * Math.ceil(0.4 / grid.bin)) * spikes.length <= 4e6;
+      // On a new window, bin just its actual smoothing support. A subsequent
+      // sigma change at the same bin size prepares counts for all smoothing radii.
+      const curveOf = i => {
+        if (curves[i]) return curves[i];
+        const counts = cacheBins && (raw[i] || (raw[i] = C.smoothingBins(spikes[i], grid)));
+        return (curves[i] = C.curveFromBins(spikes[i], grid, counts));
+      };
+      summary = {grid, groups: visible.map(g => C.psthFromCurves(g.rows, curveOf, T.trial, grid.n, S.weight))};
+      cache.summaries.set(summaryKey, summary);
+      // Store compact group summaries for recent slider settings. Bound even very fine grids.
+      const limit = Math.min(16, Math.max(1, Math.floor(2e6 / (grid.n * (1 + 2 * visible.length)))));
+      while (cache.summaries.size > limit) cache.summaries.delete(cache.summaries.keys().next().value);
+    }
+    cache.displayed = summaryKey;
+    const grid = M.grid = summary.grid;
+    visible.forEach((g, i) => { g.psth = summary.groups[i]; });
+    const cw = S.cw, rateKey = `${cw}|${S.weight}`;
+    if (M.rateKey !== rateKey) {
+      M.cw = cw.slice(); M.rateKey = rateKey;
+      const counts = new Int32Array(T.n).fill(-1);
+      M.ctx.count = i => counts[i] >= 0 ? counts[i] : (counts[i] = C.countIn(spikes[i], cw[0], cw[1]));
+      for (const g of visible) g.rate = C.windowRates(g.rows, i => spikes[i], T.trial, cw[0], cw[1], S.weight, M.ctx.count);
+    }
+    const errMul = S.err === 'ci' ? 1.96 : S.err === 'sem' ? 1 : 0;
+    let ymax = 0;
+    for (const g of visible) for (let j = 0; j < grid.n; j++) {
+      const v = g.psth.mean[j] + errMul * (g.psth.sem[j] || 0);
+      if (Number.isFinite(v)) ymax = Math.max(ymax, v);
+    }
+    ymax = S.ylock || niceMax(Math.max(1, ymax * 1.06));
+    M.ymax = ymax; M.errMul = errMul;
+    return M;
+  }
+
+  function rasterSelection(T, raster, pre, post, yoke) {
     const elig = C.eligibility(raster, pre, post);
     const fmask = C.filterMask(T, activeFilters(T));
     const rows = [], excl = {1: 0, 2: 0, 3: 0};
@@ -448,9 +638,7 @@
     const grouping = C.groupRows(T, rows, spec);
     grouping.hasMissingColor = grouping.groups.some(g => g.colorKey === C.MISSING);
     const hidden = new Set(S.hidden);
-    const spikes = raster.spikesT, spikesOf = i => spikes[i];
-    const grid = C.psthGrid(pre, post, S.bin, S.sigma);
-    const cw = S.cw;
+    const spikes = raster.spikesT;
     const markerData = {};
     for (const m of S.markers) {
       if (m.off) continue;
@@ -458,37 +646,20 @@
       if (!start || (m.end && !end)) continue;
       markerData[m.id] = C.markerTimes(T, rows, start, m, end, [pre, post]);
     }
-    // Per-row smoothed curves depend only on the unit's spikes and the grid, so
-    // filtering, grouping, sorting and markers reuse them.
-    const curveKey = `${rasterKey()}|${R.lo}|${R.hi}|${pre}|${post}|${S.bin}|${S.sigma}`;
-    if (!D.curves || D.curves.key !== curveKey) D.curves = {key: curveKey, map: new Map()};
-    const curveMap = D.curves.map;
-    const curveOf = i => { let c = curveMap.get(i); if (!c) { c = C.rowCurve(spikes[i], grid); curveMap.set(i, c); } return c; };
-    const counts = new Map();
-    const count = i => { if (!counts.has(i)) counts.set(i, C.countIn(spikes[i], cw[0], cw[1])); return counts.get(i); };
-    const ctx = {count, markers: markerData};
+    const ctx = {markers: markerData, count: i => C.countIn(spikes[i], S.cw[0], S.cw[1])};
     for (const g of grouping.groups) {
       g.hidden = hidden.has(g.key);
       const own = S.gstyle[g.key] || {};
       g.color = own.c ? paint(own.c) : groupColor(g, grouping, T);
       g.dash = Number.isInteger(own.d) ? DASHES[own.d % DASHES.length] : DASHES[g.styleIndex % DASHES.length];
       g.sorted = C.sortRows(T, g.rows, S.sort, S.dir, ctx);
-      if (!g.hidden) {
-        g.psth = C.psthFromCurves(g.rows, curveOf, T.trial, grid.n, S.weight);
-        g.rate = C.windowRates(g.rows, spikesOf, T.trial, cw[0], cw[1], S.weight);
-      }
     }
     const visible = grouping.groups.filter(g => !g.hidden);
-    const errMul = S.err === 'ci' ? 1.96 : S.err === 'sem' ? 1 : 0;
-    let ymax = 0;
-    for (const g of visible) for (let j = 0; j < grid.n; j++) {
-      const v = g.psth.mean[j] + errMul * (g.psth.sem[j] || 0);
-      if (Number.isFinite(v)) ymax = Math.max(ymax, v);
-    }
-    ymax = S.ylock || niceMax(Math.max(1, ymax * 1.06));
-    const unit = D.units.find(u => u.id === S.unit) || raster.unit;
-    return {T, raster, rows, grouping, visible, grid, cw, excl, filtered, markerData, ctx, ymax, errMul, unit, pre, post, spikes, elig, fmask,
-      yoke, yoked, yokeKey: yoke ? yoke.key : null};
+    const trials = new Set();
+    for (const g of visible) for (const i of g.rows) trials.add(T.trial[i]);
+    return {T, raster, rows, grouping, visible, excl, filtered, markerData, ctx, pre, post, spikes, elig, fmask,
+      unit: D.unitMap.get(S.unit) || raster.unit, yoke, yoked, yokeKey: yoke ? yoke.key : null,
+      trialCount: trials.size, medians: new Map()};
   }
   function niceMax(v) {
     const p = Math.pow(10, Math.floor(Math.log10(v)));
@@ -511,6 +682,65 @@
   }
   const shortSession = id => { const m = /^sub-([^_]+)_ses-(\d{4})_(\d{2})_(\d{2})(.*)$/.exec(id); return m ? `${m[1]} · ${m[2]}-${m[3]}-${m[4]}${m[5]}` : id; };
   const policyText = () => (S.policy === 'verified_stable' ? 'stable trials' : 'all complete trials');
+
+  // A group's summary owns its screen paths. Revisiting a slider value can reuse
+  // the geometry, while a resized plot or a different error scale replaces it.
+  const psthPaths = new WeakMap();
+  function groupPaths(g, times, X, Y, key, errMul) {
+    const prior = psthPaths.get(g.psth);
+    if (prior?.key === key) return prior;
+    let mean = '', band = '';
+    for (let j = 0; j < times.length; j++) {
+      const to = (j ? 'L' : 'M') + f1(X(times[j])) + ' ';
+      mean += to + f1(Y(g.psth.mean[j]));
+      if (errMul && g.psth.n >= 2) band += to + f1(Y(g.psth.mean[j] + errMul * g.psth.sem[j]));
+    }
+    if (band) {
+      for (let j = times.length - 1; j >= 0; j--) band += 'L' + f1(X(times[j])) + ' ' + f1(Y(Math.max(0, g.psth.mean[j] - errMul * g.psth.sem[j])));
+      band += 'Z';
+    }
+    const paths = {key, mean, band};
+    psthPaths.set(g.psth, paths);
+    return paths;
+  }
+
+  // Dense line rasters snap each displayed tick to the nearest physical pixel.
+  // Hover coordinates, the PSTH and vector exports retain the original spike times.
+  const rasterBitmaps = new WeakMap();
+  const littleEndian = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
+  function tickBitmap(canvas, ctx, groups, x0, rTop, ratio) {
+    if (!littleEndian || !ctx.createImageData || !ctx.putImageData || canvas.width * canvas.height > 4e6) return null;
+    if (groups.some(g => !/^#[\da-f]{6}$/i.test(g.color))) return null;
+    let buffer = rasterBitmaps.get(canvas);
+    if (!buffer || buffer.img.width !== canvas.width || buffer.img.height !== canvas.height) {
+      const img = ctx.createImageData(canvas.width, canvas.height);
+      buffer = {img, pixels: new Uint32Array(img.data.buffer, img.data.byteOffset, img.width * img.height)};
+      rasterBitmaps.set(canvas, buffer);
+    } else buffer.pixels.fill(0);
+    const {img, pixels} = buffer;
+    const colors = new Map(groups.map(g => {
+      const v = parseInt(g.color.slice(1), 16);
+      return [g, 0xff000000 | (v >> 16) | (v & 0xff00) | ((v & 255) << 16)];
+    }));
+    const stride = canvas.width;
+    return {
+      row(g, top, height, width) {
+        const rgb = colors.get(g), w = Math.max(1, Math.round(width * ratio)), h = Math.max(1, Math.round(height * ratio));
+        const row = Math.round((top + height / 2 - rTop + 6) * ratio - h / 2) * stride;
+        const shift = (2 - x0) * ratio - w / 2;
+        if (w === 2 && h === 2) return x => {
+          const p = row + Math.round(x * ratio + shift);
+          pixels[p] = pixels[p + 1] = pixels[p + stride] = pixels[p + stride + 1] = rgb;
+        };
+        if (w === 1 && h === 1) return x => { pixels[row + Math.round(x * ratio + shift)] = rgb; };
+        return x => {
+          let start = row + Math.round(x * ratio + shift);
+          for (let j = 0; j < h; j++, start += stride) for (let i = 0; i < w; i++) pixels[start + i] = rgb;
+        };
+      },
+      paint() { ctx.putImageData(img, 0, 0); },
+    };
+  }
 
   /**
    * Build the figure SVG. Returns {svg, layout}. opts.export adds a title and legend
@@ -548,7 +778,7 @@
     const height = top + nRowsP * panelH + (nRowsP - 1) * gapY;
     const [pre, post] = [M.pre, M.post];
     const out = [];
-    const layout = {panels: [], pre, post, ymax: M.ymax, width, height};
+    const layout = {panels: [], canvases: [], pre, post, ymax: M.ymax, width, height};
     const f = v => f1(v);
     panels.forEach((p, pi) => {
       const cx = (pi % cols) * (panelW + gapX), cy = top + Math.floor(pi / cols) * (panelH + gapY);
@@ -562,110 +792,173 @@
       layout.panels.push(L);
       if (nP > 1) out.push(`<text x="${f(x0)}" y="${f(cy + 14)}" font-size="12.5" font-weight="600" fill="${ink}">${esc(p.label)}</text>`);
 
-      // ---- raster
-      let blocks;
-      if (S.grouped) blocks = gs.map(g => ({g, rows: g.sorted}));
-      else {
-        const all = C.sortRows(M.T, gs.flatMap(g => g.rows), S.sort, S.dir, M.ctx);
-        const owner = new Map(); gs.forEach(g => g.rows.forEach(i => owner.set(i, g)));
-        blocks = [{g: null, rows: all, owner}];
-      }
-      blocks.forEach(b => { b.full = b.rows; });
-      const total = blocks.reduce((a, b) => a + b.rows.length, 0);
-      const cap = Math.max(300, Math.round(rasterH * 4));
-      if (total > cap) {
-        blocks.forEach(b => { b.all = b.rows.length; b.rows = C.thin(b.rows, Math.max(1, Math.round(b.rows.length * cap / total))); });
-        L.thinned = {shown: blocks.reduce((a, b) => a + b.rows.length, 0), total};
-      }
-      const nRows = blocks.reduce((a, b) => a + b.rows.length, 0);
-      const gap = S.grouped ? 3 : 0;
-      const rowH = (rasterH - gap * Math.max(0, blocks.length - 1)) / Math.max(1, nRows);
       const cw0 = X(clamp(M.cw[0], pre, post)), cw1 = X(clamp(M.cw[1], pre, post));
-      out.push(`<rect x="${f(cw0)}" y="${f(rTop)}" width="${f(cw1 - cw0)}" height="${rasterH}" fill="${windowC}" opacity="${isDark() ? 0.55 : 0.5}"/>`);
       const markers = S.markers.filter(m => !m.off && M.markerData[m.id]);
-      let y = rTop;
-      const tickH = Math.min(9, Math.max(1, rowH * 0.8));
-      const bandPaths = new Map(), tickPaths = new Map(), dotPaths = new Map();
-      for (const b of blocks) {
-        const blockTop = y;
-        b.rows.forEach((i, k) => {
-          const yc = y + (k + 0.5) * rowH;
-          const g = b.g || b.owner.get(i);
-          const spikes = M.spikes[i];
-          let d = tickPaths.get(g) || '';
-          if (S.tick === 'dot') {
-            const r = f(Math.min(1.5, Math.max(0.55, rowH * 0.42)));
-            const dot = ` ${f(yc)}a${r} ${r} 0 1 0 ${f(2 * r)} 0a${r} ${r} 0 1 0 ${f(-2 * r)} 0`;
-            for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++)
-              d += `M${f(X(spikes[s]) - r)}${dot}`;
-          } else {
-            const tick = ` ${f(yc - tickH / 2)}v${f(tickH)}`;
-            for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++)
-              d += `M${f(X(spikes[s]))}${tick}`;
-          }
-          tickPaths.set(g, d);
-          for (const m of markers) {
-            const hits = M.markerData[m.id][i];
-            if (!hits) continue;
-            for (const h of hits) {
-              if (m.end && Number.isFinite(h.t2)) {
-                const a = clamp(h.t, pre, post), z = clamp(h.t2, pre, post);
-                if (z > a) bandPaths.set(m, (bandPaths.get(m) || '') + `M${f(X(a))} ${f(yc - rowH / 2)}H${f(X(z))}v${f(Math.max(rowH, 0.6))}H${f(X(a))}Z`);
+      const zeroX = X(0);
+      if (opts.reuseLayout) {
+        L.blocks = opts.reuseLayout.panels[pi].blocks;
+        L.thinned = opts.reuseLayout.panels[pi].thinned;
+      } else {
+        // ---- raster
+        out.push(`<rect ${opts.export ? '' : `id="rasterWindow${pi}" `}x="${f(cw0)}" y="${f(rTop)}" width="${f(cw1 - cw0)}" height="${rasterH}" fill="${windowC}" opacity="${isDark() ? 0.55 : 0.5}"/>`);
+        let blocks;
+        if (S.grouped) blocks = gs.map(g => ({g, rows: g.sorted}));
+        else {
+          const all = C.sortRows(M.T, gs.flatMap(g => g.rows), S.sort, S.dir, M.ctx);
+          const owner = new Map(); gs.forEach(g => g.rows.forEach(i => owner.set(i, g)));
+          blocks = [{g: null, rows: all, owner}];
+        }
+        blocks.forEach(b => { b.full = b.rows; });
+        const total = blocks.reduce((a, b) => a + b.rows.length, 0);
+        const cap = Math.max(300, Math.round(rasterH * 4));
+        if (total > cap) {
+          blocks.forEach(b => { b.all = b.rows.length; b.rows = C.thin(b.rows, Math.max(1, Math.round(b.rows.length * cap / total))); });
+          L.thinned = {shown: blocks.reduce((a, b) => a + b.rows.length, 0), total};
+        }
+        const nRows = blocks.reduce((a, b) => a + b.rows.length, 0);
+        const gap = S.grouped ? 3 : 0;
+        const rowH = (rasterH - gap * Math.max(0, blocks.length - 1)) / Math.max(1, nRows);
+        let y = rTop;
+        const tickH = Math.min(9, Math.max(1, rowH * 0.8));
+        const bandPaths = new Map(), tickPaths = new Map(), dotPaths = new Map();
+        const surfaces = D.rasterSurfaces || (D.rasterSurfaces = []);
+        let canvas = null;
+        if (opts.screen && document.createElement) {
+          canvas = surfaces[pi] || document.createElement('canvas');
+          if (pi < 4) surfaces[pi] = canvas;
+        }
+        const ctx = canvas?.getContext?.('2d');
+        let bitmap;
+        if (ctx) {
+          const w = Math.ceil(plotW) + 4, h = rasterH + 12, dpr = window.devicePixelRatio || 1;
+          const W = Math.ceil(w * dpr), H = Math.ceil(h * dpr);
+          if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+          canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+          if (nRows >= 160 && S.tick === 'line') bitmap = tickBitmap(canvas, ctx, gs, x0, rTop, dpr);
+          if (!bitmap) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H); }
+          ctx.setTransform(dpr, 0, 0, dpr, (2 - x0) * dpr, (6 - rTop) * dpr);
+          layout.canvases.push({id: 'rasterPixels' + pi, canvas, w, h});
+        }
+        for (const b of blocks) {
+          const blockTop = y;
+          b.rows.forEach((i, k) => {
+            const yc = y + (k + 0.5) * rowH;
+            const g = b.g || b.owner.get(i);
+            const spikes = M.spikes[i];
+            let d = tickPaths.get(g) || '';
+            if (ctx) {
+              ctx.fillStyle = g.color;
+              const dot = S.tick === 'dot', r = f(clamp(rowH * 0.42, 0.55, 1.5));
+              const y = f(yc - tickH / 2), w = rowH < 1.5 ? 0.9 : 1.1;
+              const stamp = bitmap && bitmap.row(g, y, f(tickH), w);
+              if (dot) ctx.beginPath();
+              for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++) {
+                const x = f(X(spikes[s]));
+                if (dot) { ctx.moveTo(x + r, f(yc)); ctx.arc(x, f(yc), r, 0, 2 * Math.PI); }
+                else if (stamp) stamp(x);
+                else ctx.fillRect(x - w / 2, y, w, f(tickH));
               }
-              if (h.t >= pre && h.t <= post) {
-                const r = f(clamp(rowH * 0.55, 1.1, 2.6));
-                dotPaths.set(m, (dotPaths.get(m) || '') + `M${f(X(h.t) - r)} ${f(yc)}a${r} ${r} 0 1 0 ${f(2 * r)} 0a${r} ${r} 0 1 0 ${f(-2 * r)} 0`);
+              if (dot) ctx.fill();
+            } else if (S.tick === 'dot') {
+              const r = f(Math.min(1.5, Math.max(0.55, rowH * 0.42)));
+              const dot = ` ${f(yc)}a${r} ${r} 0 1 0 ${f(2 * r)} 0a${r} ${r} 0 1 0 ${f(-2 * r)} 0`;
+              for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++)
+                d += `M${f(X(spikes[s]) - r)}${dot}`;
+            } else {
+              const tick = ` ${f(yc - tickH / 2)}v${f(tickH)}`;
+              for (let s = C.lowerBound(spikes, pre); s < spikes.length && spikes[s] < post; s++)
+                d += `M${f(X(spikes[s]))}${tick}`;
+            }
+            tickPaths.set(g, d);
+            for (const m of markers) {
+              const hits = M.markerData[m.id][i];
+              if (!hits) continue;
+              for (const h of hits) {
+                if (m.end && Number.isFinite(h.t2)) {
+                  const a = clamp(h.t, pre, post), z = clamp(h.t2, pre, post);
+                  if (z > a) bandPaths.set(m, (bandPaths.get(m) || '') + `M${f(X(a))} ${f(yc - rowH / 2)}H${f(X(z))}v${f(Math.max(rowH, 0.6))}H${f(X(a))}Z`);
+                }
+                if (h.t >= pre && h.t <= post) {
+                  const r = f(clamp(rowH * 0.55, 1.1, 2.6));
+                  dotPaths.set(m, (dotPaths.get(m) || '') + `M${f(X(h.t) - r)} ${f(yc)}a${r} ${r} 0 1 0 ${f(2 * r)} 0a${r} ${r} 0 1 0 ${f(-2 * r)} 0`);
+                }
               }
             }
+          });
+          const h = b.rows.length * rowH;
+          L.blocks.push({g: b.g, owner: b.owner, rows: b.rows, full: b.full, top: blockTop, rowH, height: h});
+          if (b.g) {
+            out.push(`<rect x="${f(x0 - 7)}" y="${f(blockTop)}" width="3" height="${f(Math.max(h, 1))}" rx="1.5" fill="${b.g.color}"/>`);
+            if (showN && h >= 10) out.push(`<text x="${f(x1 + 5)}" y="${f(blockTop + h / 2 + 3.5)}" font-size="10" fill="${b.g.color}">${b.all || b.rows.length}</text>`);
           }
-        });
-        const h = b.rows.length * rowH;
-        L.blocks.push({g: b.g, owner: b.owner, rows: b.rows, full: b.full, top: blockTop, rowH, height: h});
-        if (b.g) {
-          out.push(`<rect x="${f(x0 - 7)}" y="${f(blockTop)}" width="3" height="${f(Math.max(h, 1))}" rx="1.5" fill="${b.g.color}"/>`);
-          if (showN && h >= 10) out.push(`<text x="${f(x1 + 5)}" y="${f(blockTop + h / 2 + 3.5)}" font-size="10" fill="${b.g.color}">${b.all || b.rows.length}</text>`);
+          y += h + gap;
         }
-        y += h + gap;
-      }
-      for (const [m, d] of bandPaths) out.push(`<path d="${d}" fill="${paint(m.c)}" opacity="0.16"/>`);
-      for (const [g, d] of tickPaths) {
-        if (!d) continue;
-        out.push(S.tick === 'dot' ? `<path d="${d}" fill="${g.color}"/>` : `<path d="${d}" stroke="${g.color}" stroke-width="${rowH < 1.5 ? 0.9 : 1.1}" fill="none"/>`);
-      }
-      for (const [m, d] of dotPaths) out.push(`<path d="${d}" fill="${paint(m.c)}" stroke="${bg}" stroke-width="0.5"/>`);
-      if (!nRows) out.push(`<text x="${f((x0 + x1) / 2)}" y="${f(rTop + rasterH / 2)}" text-anchor="middle" font-size="12" fill="${muted}">no events</text>`);
-      const zeroX = X(0);
-      if (pre < 0 && post > 0) out.push(`<line x1="${f(zeroX)}" x2="${f(zeroX)}" y1="${f(rTop)}" y2="${f(rBot)}" stroke="${ink}" stroke-width="1" stroke-dasharray="2 3" opacity="0.7"/>`);
-      for (const r of S.refs) if (r > pre && r < post) out.push(`<line x1="${f(X(r))}" x2="${f(X(r))}" y1="${f(rTop)}" y2="${f(rBot)}" stroke="${muted}" stroke-width="1" stroke-dasharray="5 3"/>`);
-      out.push(`<text transform="translate(${f(x0 - 16)},${f((rTop + rBot) / 2)}) rotate(-90)" text-anchor="middle" font-size="11" fill="${muted}">${L.thinned && opts.export ? `events (${L.thinned.shown} of ${L.thinned.total} drawn)` : 'events'}</text>`);
-      // On screen, thinning is a state, shown only while it happens.
-      if (L.thinned && !opts.export) {
-        const tx = `${L.thinned.shown} / ${L.thinned.total} rows`, bw = tx.length * 5.7 + 14;
-        out.push(`<rect x="${f(x0 + 6)}" y="${f(rTop + 6)}" width="${f(bw)}" height="17" rx="8.5" fill="${bg}" stroke="${axisC}" opacity="0.94"/>`,
-          `<text x="${f(x0 + 6 + bw / 2)}" y="${f(rTop + 18)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${muted}">${tx}</text>`);
+        for (const [m, d] of bandPaths) out.push(`<path d="${d}" fill="${paint(m.c)}" opacity="0.16"/>`);
+        if (ctx) {
+          if (bitmap) bitmap.paint();
+          const {id, w, h} = layout.canvases[layout.canvases.length - 1];
+          out.push(`<foreignObject id="${id}" x="${x0 - 2}" y="${rTop - 6}" width="${w}" height="${h}" pointer-events="none"></foreignObject>`);
+        }
+        for (const [g, d] of tickPaths) {
+          if (!d) continue;
+          out.push(S.tick === 'dot' ? `<path d="${d}" fill="${g.color}"/>` : `<path d="${d}" stroke="${g.color}" stroke-width="${rowH < 1.5 ? 0.9 : 1.1}" fill="none"/>`);
+        }
+        for (const [m, d] of dotPaths) out.push(`<path d="${d}" fill="${paint(m.c)}" stroke="${bg}" stroke-width="0.5"/>`);
+        if (!nRows) out.push(`<text x="${f((x0 + x1) / 2)}" y="${f(rTop + rasterH / 2)}" text-anchor="middle" font-size="12" fill="${muted}">no events</text>`);
+        if (pre < 0 && post > 0) out.push(`<line x1="${f(zeroX)}" x2="${f(zeroX)}" y1="${f(rTop)}" y2="${f(rBot)}" stroke="${ink}" stroke-width="1" stroke-dasharray="2 3" opacity="0.7"/>`);
+        for (const r of S.refs) if (r > pre && r < post) out.push(`<line x1="${f(X(r))}" x2="${f(X(r))}" y1="${f(rTop)}" y2="${f(rBot)}" stroke="${muted}" stroke-width="1" stroke-dasharray="5 3"/>`);
+        out.push(`<text transform="translate(${f(x0 - 16)},${f((rTop + rBot) / 2)}) rotate(-90)" text-anchor="middle" font-size="11" fill="${muted}">${L.thinned && opts.export ? `events (${L.thinned.shown} of ${L.thinned.total} drawn)` : 'events'}</text>`);
+        // On screen, thinning is a state, shown only while it happens.
+        if (L.thinned && !opts.export) {
+          const tx = `${L.thinned.shown} / ${L.thinned.total} rows`, bw = tx.length * 5.7 + 14;
+          out.push(`<rect x="${f(x0 + 6)}" y="${f(rTop + 6)}" width="${f(bw)}" height="17" rx="8.5" fill="${bg}" stroke="${axisC}" opacity="0.94"/>`,
+            `<text x="${f(x0 + 6 + bw / 2)}" y="${f(rTop + 18)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${muted}">${tx}</text>`);
+        }
       }
 
       // ---- PSTH
+      const pathKey = [x0, plotW, pre, post, pBot, psthH, M.ymax, M.errMul].join('|');
+      const paths = gs.map(g => groupPaths(g, M.grid.times, X, Y, pathKey, M.errMul));
+      if (opts.curvesOnly) {
+        paths.forEach((path, i) => {
+          $('psthCurve' + pi + '-' + i).setAttribute('d', path.mean);
+          if (path.band) $('psthBand' + pi + '-' + i).setAttribute('d', path.band);
+        });
+        return;
+      }
+      const psthStart = out.length;
+      if (opts.screen && !opts.reuseLayout) out.push(`<g id="psthLayer${pi}">`);
       const yt = niceTicks(0, M.ymax, psthH > 180 ? 5 : 4);
       for (const v of yt) out.push(`<line x1="${f(x0)}" x2="${f(x1)}" y1="${f(Y(v))}" y2="${f(Y(v))}" stroke="${gridC}" stroke-width="1"/>`);
-      out.push(`<rect x="${f(cw0)}" y="${f(pTop)}" width="${f(cw1 - cw0)}" height="${psthH}" fill="${windowC}" opacity="${isDark() ? 0.55 : 0.6}"/>`);
+      out.push(`<rect ${opts.screen ? `id="psthWindow${pi}" ` : ''}x="${f(cw0)}" y="${f(pTop)}" width="${f(cw1 - cw0)}" height="${psthH}" fill="${windowC}" opacity="${isDark() ? 0.55 : 0.6}"/>`);
       // Grips on the count window's edges: drag one to move it (bindFigure).
-      if (!opts.export) for (const gx of [cw0, cw1]) out.push(`<rect x="${f(gx - 3)}" y="${f(pTop + psthH / 2 - 14)}" width="6" height="28" rx="3" fill="${isDark() ? '#b08a3a' : '#c99a2e'}" pointer-events="none"/>`);
+      if (!opts.export) for (const [edge, gx] of [cw0, cw1].entries()) out.push(`<rect id="cwGrip${pi}-${edge}" x="${f(gx - 3)}" y="${f(pTop + psthH / 2 - 14)}" width="6" height="28" rx="3" fill="${isDark() ? '#b08a3a' : '#c99a2e'}" pointer-events="none"/>`);
       if (pre < 0 && post > 0) out.push(`<line x1="${f(zeroX)}" x2="${f(zeroX)}" y1="${f(pTop)}" y2="${f(pBot)}" stroke="${ink}" stroke-width="1" stroke-dasharray="2 3" opacity="0.7"/>`);
       for (const r of S.refs) if (r > pre && r < post) out.push(`<line x1="${f(X(r))}" x2="${f(X(r))}" y1="${f(pTop)}" y2="${f(pBot)}" stroke="${muted}" stroke-width="1" stroke-dasharray="5 3"/>`);
       // marker medians
       if (S.medians) {
         let li = 0;
         for (const m of markers) {
-          const rowsHere = gs.flatMap(g => g.rows);
-          const med = C.median(rowsHere.map(i => C.markerLatency(M.markerData[m.id][i])));
+          let panelMedians = M.medians.get(p.key);
+          if (!panelMedians) M.medians.set(p.key, panelMedians = new Map());
+          let values = panelMedians.get(m.id);
+          if (!values) {
+            const all = [], groups = new Map();
+            for (const g of gs) {
+              const hits = g.rows.map(i => C.markerLatency(M.markerData[m.id][i]));
+              for (const latency of hits) all.push(latency);
+              groups.set(g, C.median(hits));
+            }
+            panelMedians.set(m.id, values = {panel: C.median(all), groups});
+          }
+          const med = values.panel;
           if (!(med >= pre && med <= post)) continue;
           const mx = X(med), c = paint(m.c);
           out.push(`<line x1="${f(mx)}" x2="${f(mx)}" y1="${f(pTop - markerLabelH + 2)}" y2="${f(pBot)}" stroke="${c}" stroke-width="1.2" stroke-dasharray="4 3"/>`);
           const anchor = mx > x1 - 110 ? 'end' : 'start';
           out.push(`<text x="${f(mx + (anchor === 'end' ? -4 : 4))}" y="${f(pTop - markerLabelH + 10 + (li % 2) * 11)}" font-size="10.5" fill="${c}" text-anchor="${anchor}">${esc(m.label || eventLabel(m.e))} (median)</text>`);
           for (const g of gs) {
-            const gm = C.median(g.rows.map(i => C.markerLatency(M.markerData[m.id][i])));
+            const gm = values.groups.get(g);
             if (gm >= pre && gm <= post) out.push(`<path d="M${f(X(gm) - 3.5)} ${f(pTop)}h7l-3.5 5z" fill="${g.color}"/>`);
           }
           li++;
@@ -673,19 +966,15 @@
       }
       out.push(`<g clip-path="url(#clip${pi})">`);
       out.push(`<clipPath id="clip${pi}"><rect x="${f(x0)}" y="${f(pTop - 2)}" width="${f(plotW)}" height="${f(psthH + 2)}"/></clipPath>`);
-      const times = M.grid.times;
-      for (const g of gs) {
-        if (!M.errMul || g.psth.n < 2) continue;
-        let d = '';
-        for (let j = 0; j < times.length; j++) d += `${j ? 'L' : 'M'}${f(X(times[j]))} ${f(Y(g.psth.mean[j] + M.errMul * g.psth.sem[j]))}`;
-        for (let j = times.length - 1; j >= 0; j--) d += `L${f(X(times[j]))} ${f(Y(Math.max(0, g.psth.mean[j] - M.errMul * g.psth.sem[j])))}`;
-        out.push(`<path d="${d}Z" fill="${g.color}" opacity="${isDark() ? 0.22 : 0.15}"/>`);
-      }
-      for (const g of gs) {
-        let d = '';
-        for (let j = 0; j < times.length; j++) d += `${j ? 'L' : 'M'}${f(X(times[j]))} ${f(Y(g.psth.mean[j]))}`;
-        out.push(`<path d="${d}" fill="none" stroke="${g.color}" stroke-width="${narrow ? 1.8 : 2}" stroke-linejoin="round" stroke-linecap="round"${g.dash ? ` stroke-dasharray="${g.dash}"` : ''}/>`);
-      }
+      gs.forEach((g, i) => {
+        if (!paths[i].band) return;
+        const id = opts.screen ? ` id="psthBand${pi}-${i}"` : '';
+        out.push(`<path${id} d="${paths[i].band}" fill="${g.color}" opacity="${isDark() ? 0.22 : 0.15}"/>`);
+      });
+      gs.forEach((g, i) => {
+        const id = opts.screen ? ` id="psthCurve${pi}-${i}"` : '';
+        out.push(`<path${id} d="${paths[i].mean}" fill="none" stroke="${g.color}" stroke-width="${narrow ? 1.8 : 2}" stroke-linejoin="round" stroke-linecap="round"${g.dash ? ` stroke-dasharray="${g.dash}"` : ''}/>`);
+      });
       out.push('</g>');
       // axes
       out.push(`<line x1="${f(x0)}" x2="${f(x0)}" y1="${f(pTop)}" y2="${f(pBot)}" stroke="${axisC}"/>`);
@@ -698,6 +987,11 @@
       }
       out.push(`<text x="${f((x0 + x1) / 2)}" y="${f(pBot + 33)}" text-anchor="middle" font-size="11.5" fill="${ink}">time from ${esc(eventLabel(S.align))} (s)</text>`);
       out.push(`<text transform="translate(${f(cx + 11)},${f((pTop + pBot) / 2)}) rotate(-90)" text-anchor="middle" font-size="11.5" fill="${ink}">spikes/s</text>`);
+      if (opts.reuseLayout) {
+        $('psthLayer' + pi).innerHTML = out.splice(psthStart).join('');
+        return;
+      }
+      if (opts.screen) out.push('</g>');
       if (!opts.export) {
         out.push(`<rect class="hit" data-kind="raster" data-p="${pi}" x="${f(x0)}" y="${f(rTop)}" width="${f(plotW)}" height="${rasterH}" fill="transparent"/>`);
         out.push(`<rect class="hit" data-kind="psth" data-p="${pi}" x="${f(x0)}" y="${f(pTop)}" width="${f(plotW)}" height="${psthH}" fill="transparent"/>`);
@@ -707,6 +1001,7 @@
           `<rect class="rgrip" x="${f((x0 + x1) / 2 - 22)}" y="${f(gy - 2.5)}" width="44" height="5" rx="2.5" pointer-events="none"/>`);
       }
     });
+    if (opts.reuseLayout) return {layout};
     const meta = opts.export ? `<metadata>${esc(JSON.stringify(provenance(M)))}</metadata>` : '';
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${Math.ceil(height)}" viewBox="0 0 ${width} ${Math.ceil(height)}" font-family="${font}">` +
       meta + (opts.export ? `<rect x="-20" y="-20" width="${width + 40}" height="${Math.ceil(height) + 40}" fill="${bg}"/>` : '') +
@@ -740,9 +1035,13 @@
   const sigGroups = M => M.visible.filter(g => g.rate && g.rate.n).map(g => ({key: g.key, panel: g.panel, values: g.rate.values}));
   function sigState(M) {
     if (!St || !S.bars) return {status: 'none'};
-    const groups = sigGroups(M), plan = St.comparisons(groups);
-    if (!plan.pairs.length) return {status: 'none', plan};
-    const key = St.contentKey(groups), result = SIG_CACHE.get(key);
+    if (!M.rateKey || !M.sigInput || M.sigInput.rateKey !== M.rateKey) {
+      const groups = sigGroups(M), plan = St.comparisons(groups);
+      M.sigInput = {rateKey: M.rateKey, groups, plan, key: plan.pairs.length ? St.contentKey(groups) : null};
+    }
+    const {groups, plan, key} = M.sigInput;
+    if (!key) return {status: 'none', plan};
+    const result = SIG_CACHE.get(key);
     if (result) return {status: result.error ? 'error' : 'done', key, plan, result};
     sigRequest(key, groups);
     return {status: 'pending', key, plan};
@@ -941,6 +1240,11 @@
     for (const s of series) for (const v of s.v) max = Math.max(max, v);
     return {L, series, max: niceMax(Math.max(1, max * 1.1))};
   }
+  function rowRatePath(s, X) {
+    let d = '';
+    for (let j = 0; j < s.v.length; j++) d += `${j ? 'L' : 'M'}${f1(X(s.v[j]))} ${f1(s.y[j])}`;
+    return d;
+  }
   /** The strip as SVG elements in the figure's y coordinates; x from 0 to width. */
   function rowRateSVG(R, width, opts = {}) {
     const muted = figVar('--fig-muted'), gridC = figVar('--fig-grid'), axisC = figVar('--fig-axis');
@@ -950,11 +1254,10 @@
     const out = [];
     const ticks = niceTicks(0, R.max, Math.max(2, Math.round((x1 - x0) / 45)));
     for (const v of ticks) if (v > 0) out.push(`<line x1="${f(X(v))}" x2="${f(X(v))}" y1="${f(L.rTop)}" y2="${f(L.rBot)}" stroke="${gridC}"/>`);
-    for (const s of R.series) {
-      if (s.v.length === 1) { out.push(`<circle cx="${f(X(s.v[0]))}" cy="${f(s.y[0])}" r="2" fill="${s.g.color}"/>`); continue; }
-      let d = '';
-      s.v.forEach((v, j) => { d += `${j ? 'L' : 'M'}${f(X(v))} ${f(s.y[j])}`; });
-      out.push(`<path d="${d}" fill="none" stroke="${s.g.color}" stroke-width="1.5" stroke-linejoin="round"${s.g.dash ? ` stroke-dasharray="${s.g.dash}"` : ''}/>`);
+    for (const [i, s] of R.series.entries()) {
+      const id = opts.export ? '' : ` id="rowRateCurve${i}"`;
+      if (s.v.length === 1) { out.push(`<circle${id} cx="${f(X(s.v[0]))}" cy="${f(s.y[0])}" r="2" fill="${s.g.color}"/>`); continue; }
+      out.push(`<path${id} d="${rowRatePath(s, X)}" fill="none" stroke="${s.g.color}" stroke-width="1.5" stroke-linejoin="round"${s.g.dash ? ` stroke-dasharray="${s.g.dash}"` : ''}/>`);
     }
     out.push(`<line x1="${x0}" x2="${x0}" y1="${f(L.rTop)}" y2="${f(L.rBot)}" stroke="${axisC}"/>`,
       `<line x1="${x0}" x2="${x1}" y1="${f(L.rBot)}" y2="${f(L.rBot)}" stroke="${axisC}"/>`);
@@ -1007,6 +1310,7 @@
     if (D.fatal || !D.summary) { checkFinding(); publishState(); return; }
     if (S.mode === 'population') { D.layout = null; renderPopulation(); checkFinding(); publishState(); return; }
     renderRaster();
+    if (D.layout && !$('figure').classList.contains('stale')) prefetchUnits();
     drawPin();
     renderBehavior();
     fitRaster();  // after the timeline, so a just-collapsed panel is measured as collapsed
@@ -1028,19 +1332,12 @@
   function fitRaster() {
     // The timeline's loading message has a different height from its figure.
     if (S.bt && !D.behavior && !D.behaviorError) return;
-    if (!fitsWindow() || S.mode !== 'raster' || !D.layout || $('figure').classList.contains('stale')) { D.fitPasses = 0; D.fitPrev = null; return; }
+    if (!fitsWindow() || S.mode !== 'raster' || !D.layout || $('figure').classList.contains('stale')) return;
     const bottom = $('behavior').getBoundingClientRect().bottom + scrollY;
-    const excess = bottom - (innerHeight - 14);
-    const current = rasterHeight();
-    // The page grows by about one pixel per raster pixel per panel row, more when the
-    // side bar chart (which scales with the figure) is the taller column; take the slope
-    // measured since the previous pass when there is one.
-    const prev = D.fitPrev, rows = panelRows(D.layout);
-    const slope = prev && Math.abs(current - prev.h) >= 1 ? clamp((bottom - prev.bottom) / (current - prev.h), 0.5 * rows, 4 * rows) : rows;
-    const next = Math.round(clamp(current - excess / slope, RASTER_FIT_MIN, RASTER_MAX));
-    if (Math.abs(next - current) >= 2 && (D.fitPasses || 0) < 6) {
-      D.fitPasses = (D.fitPasses || 0) + 1; D.fitPrev = {h: current, bottom}; D.fitRasterH = next; schedule();
-    } else { D.fitPasses = 0; D.fitPrev = null; if (!D.fitRasterH) D.fitRasterH = current; }
+    const current = D.layout.panels[0].rBot - D.layout.panels[0].rTop;
+    // The side column fits within the figure. Stacked bars and the timeline have fixed heights.
+    const next = Math.round(clamp(current + (innerHeight - 14 - bottom) / panelRows(D.layout), RASTER_FIT_MIN, RASTER_MAX));
+    if (Math.abs(next - current) >= 2) { D.fitRasterH = next; schedule(); }
     syncRasterOut();
   }
   function syncRasterOut() {
@@ -1064,8 +1361,10 @@
     const subtitle = `${eventLabel(S.align)} · ${policyText()}${M.yoke ? ` · trials ${M.yoke.from}–${M.yoke.to}` : ''} · bin ${Math.round(S.bin * 1000)} ms · σ ${Math.round(S.sigma * 1000)} ms · ${S.weight === 'trial' ? 'trial-weighted' : 'event-weighted'} mean ± ${S.err === 'none' ? '—' : S.err === 'ci' ? '95% CI' : 'SEM'}`;
     $('title').textContent = title;
     D.figMeta = {...(D.figMeta || {}), title, subtitle};
-    renderSupport(M);
-    renderLegend(M);
+    const controlsKey = JSON.stringify([S.weight, S.medians, S.rowRate, S.bars]);
+    if (!D.layout || D.rasterScreen?.model !== M || D.rasterScreen.controlsKey !== controlsKey) {
+      renderSupport(M); renderLegend(M);
+    } else $('ymax').placeholder = S.ylock === null ? `auto · ${tidy(M.ymax, 1)}` : 'auto';
     renderQuickFilters(M);
     if (!M.rows.length) {
       fig.innerHTML = ''; $('bars').innerHTML = ''; D.layout = null;
@@ -1080,36 +1379,80 @@
     wrap.classList.toggle('stacked', !side);
     const barsW = side ? 210 : 0;
     const width = Math.max(260, Math.floor((wrap.clientWidth || stageW) - barsW - (side ? 8 : 0)));
-    const {svg, layout} = figureSVG(M, width);
-    fig.innerHTML = svg;
+    const shapeKey = JSON.stringify([width, rasterHeight(width < 560), psthHeight(width < 560), S.grouped, S.tick,
+      S.refs, S.medians, window.devicePixelRatio]);
+    const psthKey = [S.sigma, S.bin, S.weight, S.err, M.ymax].join('|');
+    const previous = D.rasterScreen;
+    const reuse = D.layout && previous?.model === M && previous.shapeKey === shapeKey && $('psthLayer0');
+    let layout = D.layout;
+    if (!reuse) {
+      const full = figureSVG(M, width, {screen: true});
+      fig.innerHTML = full.svg;
+      layout = full.layout;
+      for (const {id, canvas} of layout.canvases) $(id).appendChild(canvas);
+      layout.canvases = [];
+    } else {
+      if (previous.psthKey !== psthKey) {
+        const curvesOnly = previous.err === S.err && previous.weight === S.weight && previous.ymax === M.ymax;
+        layout = figureSVG(M, width, {screen: true, reuseLayout: layout, curvesOnly}).layout;
+      }
+      if (previous.rateKey !== M.rateKey) layout.panels.forEach((panel, pi) => {
+        const X = t => panel.x0 + (clamp(t, M.pre, M.post) - M.pre) / (M.post - M.pre) * panel.plotW;
+        const [lo, hi] = M.cw.map(X);
+        for (const id of ['rasterWindow', 'psthWindow']) {
+          const rect = $(id + pi);
+          rect.setAttribute('x', f1(lo)); rect.setAttribute('width', f1(hi - lo));
+        }
+        $('cwGrip' + pi + '-0').setAttribute('x', f1(lo - 3));
+        $('cwGrip' + pi + '-1').setAttribute('x', f1(hi - 3));
+      });
+    }
     D.layout = layout;
-    D.figMeta = {title, subtitle, width};
+    D.figMeta = {title, subtitle, width, method: `rows are events; half-open count window; ${S.policy === 'verified_stable' ? 'stability from the exact NWB (v0.1 rule, 0.4 s guard)' : 'no stability filter'}`};
+    const sideKey = [M.rateKey, side, S.rowRate, S.bars, M.sig?.status].join('|');
+    D.rasterScreen = {model: M, shapeKey, psthKey, rateKey: M.rateKey, controlsKey, sideKey, err: S.err, weight: S.weight, ymax: M.ymax};
+    if (reuse && previous.sideKey === sideKey) return;
+    const oldRate = D.rowRate;
     D.rowRate = null;
     if (side) {
       // The strip is level with the raster; the bars run from below it (or, without it, from
       // just above the PSTH) to the figure's bottom edge, so the column is never taller than
       // the figure (which the fit relies on).
       const L = layout.panels[0];
+      const updateSide = reuse && previous.controlsKey === controlsKey && (!S.rowRate || $('rowRateLayer')) && (!S.bars || $('rateBarsLayer'));
       let inner = '', colH = layout.height;
-      if (S.rowRate) { D.rowRate = rowRateSeries(M, L); inner += rowRateSVG(D.rowRate, barsW); }
+      if (S.rowRate) {
+        const R = D.rowRate = rowRateSeries(M, L);
+        if (updateSide && oldRate?.max === R.max) {
+          R.x0 = oldRate.x0; R.x1 = oldRate.x1;
+          const X = v => R.x0 + clamp(v / R.max, 0, 1) * (R.x1 - R.x0);
+          R.series.forEach((s, i) => {
+            const el = $('rowRateCurve' + i);
+            if (s.v.length === 1) el.setAttribute('cx', f1(X(s.v[0])));
+            else el.setAttribute('d', rowRatePath(s, X));
+          });
+        } else if (updateSide) $('rowRateLayer').innerHTML = rowRateSVG(R, barsW);
+        else inner += `<g id="rowRateLayer">${rowRateSVG(R, barsW)}</g>`;
+      }
       if (S.bars) {
         const barsTop = S.rowRate ? L.rBot + ROW_RATE_GAP : Math.max(0, L.pTop - 30);
         const h = Math.max(160, layout.height - barsTop);
-        inner += barsSVG(M, barsW, h, {screen: true}).replace(/^<svg /, `<svg x="0" y="${f1(barsTop)}" `);
+        const bars = barsSVG(M, barsW, h, {screen: true}).replace(/^<svg /, `<svg x="0" y="${f1(barsTop)}" `);
+        if (updateSide) $('rateBarsLayer').innerHTML = bars;
+        else inner += `<g id="rateBarsLayer">${bars}</g>`;
         colH = Math.max(colH, barsTop + h);
       }
+      if (updateSide) return;
       $('bars').innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${barsW}" height="${Math.ceil(colH)}" viewBox="0 0 ${barsW} ${Math.ceil(colH)}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif">${inner}</svg>` +
         (S.rowRate ? sideHide('rowRate', L.rTop, 'rate by row') : '') + (S.bars ? sideHide('bars', (S.rowRate ? L.rBot + ROW_RATE_GAP : Math.max(0, L.pTop - 30)) + 2, 'window-rate bars') : '');
     } else if (S.bars) $('bars').innerHTML = barsSVG(M, Math.min(Math.max(260, width), 140 + 70 * M.visible.length), 260, {screen: true}) + sideHide('bars', 2, 'window-rate bars');
     else $('bars').innerHTML = '';
-    D.figMeta.method = `rows are events; half-open count window; ${S.policy === 'verified_stable' ? 'stability from the exact NWB (v0.1 rule, 0.4 s guard)' : 'no stability filter'}`;
   }
 
   const sideHide = (key, top, name) => `<button type="button" class="side-x" data-hide="${key}" style="top:${f1(top)}px" aria-label="Hide ${name}" title="Hide ${name}">×</button>`;
   function renderSupport(M) {
     const shown = M.visible.reduce((a, g) => a + g.rows.length, 0);
-    const trials = new Set(); M.visible.forEach(g => g.rows.forEach(i => trials.add(M.T.trial[i])));
-    $('support').innerHTML = `<b>${shown}</b> events · <b>${trials.size}</b> trials`;
+    $('support').innerHTML = `<b>${shown}</b> events · <b>${M.trialCount}</b> trials`;
     markExclusions(M);
     $('ymax').placeholder = S.ylock === null ? `auto · ${tidy(M.ymax, 1)}` : 'auto';   // the top the PSTH has just been drawn with
   }
@@ -1206,7 +1549,9 @@
 
   function renderStructure() {
     const T = D.tables.get(S.align);
-    if (T) {
+    const key = JSON.stringify([S.color, S.style, S.panel, S.markers, S.method, Array.from({length: nComp()}, (_, k) => compName(k))]);
+    if (T && (D.structureTable !== T || D.structureKey !== key)) {
+      D.structureTable = T; D.structureKey = key;
       const grouping = fieldOptions(T, {none: 'none', grouping: true});
       for (const id of ['colorBy', 'styleBy', 'panelBy']) $(id).innerHTML = grouping;
       $('sortBy').innerHTML = fieldOptions(T, {none: '', sortExtras: true});
@@ -1270,8 +1615,11 @@
   function renderQuickFilters(M) {
     const T = M.T;
     const host = $('quickFilters');
+    const key = JSON.stringify([S.mode, M.pre, M.post, S.filters, M.yoke?.key, isDark()]);
+    if (D.quickFilters?.key === key && D.quickFilters.table === T && D.quickFilters.raster === M.raster) return;
+    D.quickFilters = {key, table: T, raster: M.raster};
     const parts = [];
-    const elig = C.eligibility(M.raster, M.pre, M.post);
+    const elig = M.elig || C.eligibility(M.raster, M.pre, M.post);
     for (const key of QUICK_FIELDS) {
       const col = T.byKey.get(key);
       if (!col) continue;
@@ -1280,7 +1628,18 @@
       const others = activeFilters(T).filter(f => f.k !== key);
       const mask = C.filterMask(T, others);
       const counts = new Map();
-      for (let i = 0; i < T.n; i++) if (mask[i] && !elig[i] && !(M && M.yoke && !M.yoke.ids.has(T.trial[i]))) { const k = C.levelKey(C.rawValue(col, i)); counts.set(k, (counts.get(k) || 0) + 1); }
+      const yoke = M.yoke;
+      if (col.kind === 'cat') {
+        const codes = col.codes, totals = new Uint32Array(col.levels.length + 1);
+        for (let i = 0; i < T.n; i++) if (mask[i] && !elig[i] && (!yoke || yoke.ids.has(T.trial[i]))) totals[codes[i] + 1]++;
+        totals.forEach((n, j) => {
+          const k = C.levelKey(j ? col.levels[j - 1] : null);
+          counts.set(k, (counts.get(k) || 0) + n);
+        });
+      } else for (let i = 0; i < T.n; i++) if (mask[i] && !elig[i] && (!yoke || yoke.ids.has(T.trial[i]))) {
+        const k = C.levelKey(C.rawValue(col, i));
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
       const f = S.filters.find(x => x.k === key && x.v);
       const on = new Set(f ? f.v : []);
       const sem = SEM[key] || {};
@@ -1566,6 +1925,11 @@
     pop.addEventListener('mouseover', e => { const item = at(e); if (item) showFieldTip(item); else hideFieldTip(); });
     pop.addEventListener('mouseleave', hideFieldTip);
     pop.addEventListener('focusin', e => { const item = at(e); if (item) showFieldTip(item); });
+    let searchFrame = null;
+    function fillSearch(el) {
+      if (el.id === 'unitSearch') fillUnitItems(el.value);
+      if (el.id === 'rosterSearch') { RF.text = el.value; fillRosterItems(); }
+    }
     pop.addEventListener('input', hideFieldTip);
     pop.addEventListener('scroll', hideFieldTip, true);
   }
@@ -1602,7 +1966,18 @@
       let body = '';
       if (levels) {
         const counts = new Map();
-        for (let i = 0; i < T.n; i++) if (mask[i] && !elig[i] && !(M && M.yoke && !M.yoke.ids.has(T.trial[i]))) { const k = C.levelKey(C.rawValue(col, i)); counts.set(k, (counts.get(k) || 0) + 1); }
+        const yoke = M.yoke;
+      if (col.kind === 'cat') {
+        const codes = col.codes, totals = new Uint32Array(col.levels.length + 1);
+        for (let i = 0; i < T.n; i++) if (mask[i] && !elig[i] && (!yoke || yoke.ids.has(T.trial[i]))) totals[codes[i] + 1]++;
+        totals.forEach((n, j) => {
+          const k = C.levelKey(j ? col.levels[j - 1] : null);
+          counts.set(k, (counts.get(k) || 0) + n);
+        });
+      } else for (let i = 0; i < T.n; i++) if (mask[i] && !elig[i] && (!yoke || yoke.ids.has(T.trial[i]))) {
+        const k = C.levelKey(C.rawValue(col, i));
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
         const on = new Set(f.v);
         body = `<div class="editor"><div class="chips">${levels.map(l => `<button type="button" class="chip${on.has(l.key) ? ' on' : ''}" data-lv="${esc(l.key)}">${esc(l.key === C.MISSING ? 'missing' : l.label)} <small>${counts.get(l.key) || 0}</small></button>`).join('')}</div>` +
           `<div class="chips"><button type="button" class="preset" data-lvall>all</button><button type="button" class="preset" data-lvnone>none</button><button type="button" class="preset" data-lvinv>invert</button></div>` +
@@ -2303,8 +2678,9 @@
   }
   const unitShort = u => (u ? `unit ${u.id}${u.peak_channel !== null && u.peak_channel !== undefined ? ` · ch ${u.peak_channel}` : ''}` : '');
   function areaColor(area) {
-    const areas = [...new Set(D.units.map(u => u.area).filter(Boolean))].sort();
-    const i = areas.indexOf(area);
+    if (D.areaPalette?.units !== D.units)
+      D.areaPalette = {units: D.units, areas: [...new Set(D.units.map(u => u.area).filter(Boolean))].sort()};
+    const i = D.areaPalette.areas.indexOf(area);
     return paint(i < 0 ? MISSING_COLOR : AREA_PALETTE[i % AREA_PALETTE.length]);
   }
 
@@ -2500,22 +2876,36 @@
     for (let u = 0; u < U; u++) sd[u] = Math.sqrt(sd[u] / Math.max(1, count)) || 1;
     fit.stats = fit.normalization ? {mu: fit.normalization.center, sd: fit.normalization.heat_sd.map(v => v || 1), mx: fit.normalization.heat_peak, n} : {mu, sd, mx, n};
   }
-  let fitTimer = 0;
-  function requestFit(req, key) {
-    if (D.fits.has(key) || D.fitErrors.has(key) || D.fitPending === key) return;
-    clearTimeout(fitTimer);
-    fitTimer = setTimeout(async () => {
-      D.fitPending = key;
-      schedule();
-      try {
-        const res = await getJSON('/api/explorer/popfit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req)});
-        prepareFit(res);
-        D.fits.set(key, res);
-        if (D.fits.size > 6) D.fits.delete(D.fits.keys().next().value);
-      } catch (e) { D.fitErrors.set(key, e.message); }
-      finally { if (D.fitPending === key) D.fitPending = null; schedule(); }
-    }, 300);
+  const populationReads = new Map();
+  function cancelPopulationReads() {
+    for (const kind of populationReads.keys()) cancelRead(populationReads, kind);
+    D.fitPending = null; D.probePending = null;
   }
+
+  async function requestPopulation(kind, req, key) {
+    const fit = kind === 'popfit', cache = fit ? D.fits : D.probes, errors = fit ? D.fitErrors : D.probeErrors;
+    const pending = fit ? 'fitPending' : 'probePending';
+    if (cache.has(key) || errors.has(key) || populationReads.get(kind)?.key === key) return;
+    cancelRead(populationReads, kind);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const read = {key, controller};
+    populationReads.set(kind, read); D[pending] = key;
+    try {
+      const res = await getJSON('/api/explorer/' + kind, {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(req), signal: controller?.signal});
+      if (populationReads.get(kind) !== read) return;
+      if (fit) prepareFit(res);
+      cachePut(cache, key, res, fit ? 16 : 8);
+    } catch (e) {
+      if (populationReads.get(kind) !== read) return;
+      errors.set(key, e.message);
+      if (!fit) toast(`Single trials: ${e.message}`, true);
+    } finally {
+      if (populationReads.get(kind) === read) { populationReads.delete(kind); D[pending] = null; schedule(); }
+    }
+  }
+  const requestFit = (req, key) => requestPopulation('popfit', req, key);
+  const requestProbe = (req, key) => requestPopulation('popprobe', req, key);
 
   // t = 0 is a circle; reference lines take these shapes in time order, on trajectories and in the cloud.
   const REF_SHAPES = ['square', 'tri', 'tridown', 'plus'];
@@ -2537,21 +2927,6 @@
     if (S.cloudZero && pre <= 0 && post >= 0) times.push(0);
     return [...new Set(times.map(t => tidy(t, 4)))].sort((a, b) => a - b).slice(0, 12);
   }
-  let probeTimer = 0;
-  function requestProbe(req, key) {
-    if (D.probes.has(key) || D.probeErrors.has(key) || D.probePending === key) return;
-    clearTimeout(probeTimer);
-    probeTimer = setTimeout(async () => {
-      D.probePending = key;
-      try {
-        const res = await getJSON('/api/explorer/popprobe', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req)});
-        D.probes.set(key, res);
-        if (D.probes.size > 8) D.probes.delete(D.probes.keys().next().value);
-      } catch (e) { D.probeErrors.set(key, e.message); toast(`Single trials: ${e.message}`, true); }
-      finally { if (D.probePending === key) D.probePending = null; schedule(); }
-    }, 150);
-  }
-
   function neuronOrder(fit, gi) {
     const U = fit.active_unit_ids.length, idx = [...Array(U).keys()];
     const [kind, arg] = String(S.nsort).split(':');
@@ -2578,19 +2953,22 @@
     const key = `${D.popKey}|${gi}|${bi}|${S.heatNorm}|${S.nsort}|${isDark()}`;
     if (D.heatCache.has(key)) return D.heatCache.get(key);
     const M = fit.groups[gi].means, n = M.length, U = order.length;
-    const canvas = document.createElement('canvas');
-    canvas.width = n; canvas.height = U;
-    const ctx = canvas.getContext('2d'), img = ctx.createImageData(n, U), dark = isDark();
+    const canvas = document.createElement?.('canvas');
+    if (canvas) { canvas.width = n; canvas.height = U; }
+    const ctx = canvas?.getContext?.('2d'), img = ctx?.createImageData?.(n, U), dark = isDark();
+    const cells = [];
     order.forEach((u, r) => {
       for (let t = 0; t < n; t++) {
         const v = S.heatNorm === 'z' ? (M[t][u] - fit.stats.mu[u]) / fit.stats.sd[u] : M[t][u] / (fit.stats.mx[u] || 1);
         const [R, G, B] = diff ? C.heatColor(2.5 * diff.values[t][u] / diff.limit, 'z', dark) : C.heatColor(v, S.heatNorm, dark);
         const o = (r * n + t) * 4;
-        img.data[o] = R; img.data[o + 1] = G; img.data[o + 2] = B; img.data[o + 3] = 255;
+        if (img) { img.data[o] = R; img.data[o + 1] = G; img.data[o + 2] = B; img.data[o + 3] = 255; }
+        else cells.push(`<rect x="${t}" y="${r}" width="1" height="1" fill="rgb(${R},${G},${B})"/>`);
       }
     });
-    ctx.putImageData(img, 0, 0);
-    const url = canvas.toDataURL('image/png');
+    if (img) ctx.putImageData(img, 0, 0);
+    const url = img ? canvas.toDataURL('image/png') : 'data:image/svg+xml,' +
+      encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${n}" height="${U}">${cells.join('')}</svg>`);
     D.heatCache.set(key, url);
     if (D.heatCache.size > 12) D.heatCache.delete(D.heatCache.keys().next().value);
     return url;
@@ -2605,6 +2983,19 @@
     const vis = M.visible.filter(g => fit.groupIndex.has(g.key));
     const pick = vis.find(g => g.key === S.heatGroup) || vis[0] || M.grouping.groups.find(g => fit.groupIndex.has(g.key));
     return pick ? {g: pick, gi: fit.groupIndex.get(pick.key)} : null;
+  }
+
+  function cloudGlyph(ctx, kind, x, y, r) {
+    if (kind === 'circle') { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 2 * Math.PI); }
+    else if (kind === 'square') ctx.rect(x - r, y - r, 2 * r, 2 * r);
+    else if (kind === 'plus') {
+      const a = r * 0.42;
+      ctx.rect(x - a, y - r, 2 * a, 2 * r); ctx.rect(x - r, y - a, 2 * r, 2 * a);
+    } else {
+      const dy = kind === 'tri' ? r : -r;
+      ctx.moveTo(x, y - 1.25 * dy); ctx.lineTo(x + 1.15 * r, y + 0.75 * dy);
+      ctx.lineTo(x - 1.15 * r, y + 0.75 * dy); ctx.lineTo(x, y - 1.25 * dy);
+    }
   }
 
   /** The population figure as one SVG; opts.export adds title and legend. */
@@ -2654,7 +3045,7 @@
     const dRight = !narrow && width - (cbox.x + cbox.w + 34) >= 540;
     const dbox = dRight ? {x: cbox.x + cbox.w + 34, y: varY + 10, w: width - cbox.x - cbox.w - 34} : {x: 0, y: cbox.y + cbox.h + 18, w: width};
     const height = Math.ceil(dRight || !diagLines ? Math.max(varY + vbox.h + 8, narrow ? cbox.y + cbox.h + 8 : 0) : opts.export ? dbox.y + 96 : dbox.y + 32);
-    const layout = {width, height, n, times, pre, post, vis, split: narrow ? null : {avail, w: trajW}};
+    const layout = {width, height, n, times, pre, post, vis, model: M, fit, staticKey: popStaticKey(), heatKey: popHeatKey(), cameraKey: popCameraKey(), split: narrow ? null : {avail, w: trajW}};
     let tcOverlay = '';
     // A time marks the bin that contains it: the same rule the server uses for single-trial probes.
     const idxOf = t => clamp(Math.floor((t - pre) / fit.bin + 1e-9), 0, n - 1);
@@ -2667,146 +3058,199 @@
       return med >= pre && med <= post ? {t: med, j: idxOf(med)} : null;
     };
 
-    // ---- trajectory
-    {
-      let [a, b, c3] = S.axes;
-      const three = S.dims === '3' && K >= 3;
-      const pad = 34, inner = Math.min(traj.w, traj.h) - 2 * pad;
-      const pts = vis.map(({fg}) => fg.coords);
-      const cloud = [];
-      if (D.probeShown && !opts.noCloud) {
-        const byKey = new Map(vis.map(({g}) => [g.key, g]));
-        for (const pr of D.probeShown.probes) for (const pg of pr.groups) {
-          const g = byKey.get(pg.key);
-          if (!g) continue;
-          const keep = C.thin([...pg.points.keys()], 1500);
-          for (const k of keep) cloud.push({g, t: pr.t, centre: pr.bin_centre, id: pg.ids[k], c: pg.points[k]});
+    if (!opts.heatOnly) drawUpperPanels();
+    if (opts.trajectoryOnly) return {svg: out.join(''), layout};
+    function drawUpperPanels() {
+      if (!opts.export && !opts.trajectoryOnly) out.push('<g id="popTrajLayer">');
+      // ---- trajectory
+      {
+        let [a, b, c3] = S.axes;
+        const three = S.dims === '3' && K >= 3;
+        const pad = 34, inner = Math.min(traj.w, traj.h) - 2 * pad;
+        const pts = vis.map(({fg}) => fg.coords);
+        const source = opts.noCloud ? null : D.probeShown;
+        const scope = JSON.stringify([S.axes, S.dims, S.cloudFit, refTimes]);
+        let geometry = M.cloudGeometry;
+        if (!geometry || geometry.source !== source || geometry.scope !== scope || geometry.fit !== fit) {
+          const cloud = [];
+          if (source) {
+            const byKey = new Map(vis.map(({g}) => [g.key, g]));
+            for (const pr of source.probes) for (const pg of pr.groups) {
+              const g = byKey.get(pg.key);
+              if (!g) continue;
+              const kind = shapeFor(pr.t, refTimes);
+              for (const k of C.thin([...pg.points.keys()], 1500))
+                cloud.push({g, t: pr.t, centre: pr.bin_centre, id: pg.ids[k], c: pg.points[k], kind});
+            }
+          }
+          geometry = {source, scope, fit, cloud};
+          if (!opts.export) M.cloudGeometry = geometry;
         }
-      }
-      const quantile = (v, q) => { const a = v.filter(Number.isFinite).sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(q * a.length))] : NaN; };
-      let project, cx = 0, cy = 0, scale = 1;
-      if (three) {
-        const mean = [0, 0, 0]; let cnt = 0;
-        for (const P of pts) for (const p of P) { mean[0] += p[a]; mean[1] += p[b]; mean[2] += p[c3]; cnt++; }
-        mean.forEach((v, i) => { mean[i] = v / Math.max(1, cnt); });
-        let R = 1e-9;
-        for (const P of pts) for (const p of P) R = Math.max(R, Math.hypot(p[a] - mean[0], p[b] - mean[1], p[c3] - mean[2]));
-        if (cloud.length && S.cloudFit === 'cloud') R = Math.max(R, quantile(cloud.map(({c: p}) => Math.hypot(p[a] - mean[0], p[b] - mean[1], p[c3] - mean[2])), 0.98) || 0);
-        scale = inner / (2.1 * R);
-        project = p => { const q = C.project3d(p[a] - mean[0], p[b] - mean[1], p[c3] - mean[2], D.view3d.yaw, D.view3d.pitch); return [traj.x + traj.w / 2 + q[0] * scale, traj.y + traj.h / 2 - q[1] * scale]; };
-        const axisEnd = R * 0.95;
-        [[1, 0, 0, a], [0, 1, 0, b], [0, 0, 1, c3]].forEach(([ux, uy, uz, k]) => {
-          const q = C.project3d(ux * axisEnd, uy * axisEnd, uz * axisEnd, D.view3d.yaw, D.view3d.pitch);
-          const x2 = traj.x + traj.w / 2 + q[0] * scale, y2 = traj.y + traj.h / 2 - q[1] * scale;
-          out.push(`<line x1="${f(traj.x + traj.w / 2)}" y1="${f(traj.y + traj.h / 2)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${axisC}" stroke-width="1" stroke-dasharray="3 3"/>`,
-            `<text x="${f(x2 + (q[0] >= 0 ? 4 : -4))}" y="${f(y2 - 3)}" font-size="10.5" fill="${muted}" text-anchor="${q[0] >= 0 ? 'start' : 'end'}">${compName(k)}</text>`);
+        const cloud = geometry.cloud;
+        const quantile = (v, q) => { const a = v.filter(Number.isFinite).sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(q * a.length))] : NaN; };
+        let project, cx = 0, cy = 0, scale = 1;
+        if (three) {
+          if (!geometry.mean) {
+            const mean = [0, 0, 0]; let cnt = 0;
+            for (const P of pts) for (const p of P) { mean[0] += p[a]; mean[1] += p[b]; mean[2] += p[c3]; cnt++; }
+            mean.forEach((v, i) => { mean[i] = v / Math.max(1, cnt); });
+            let R = 1e-9;
+            for (const P of pts) for (const p of P) R = Math.max(R, Math.hypot(p[a] - mean[0], p[b] - mean[1], p[c3] - mean[2]));
+            if (cloud.length && S.cloudFit === 'cloud') R = Math.max(R, quantile(cloud.map(({c: p}) => Math.hypot(p[a] - mean[0], p[b] - mean[1], p[c3] - mean[2])), 0.98) || 0);
+            geometry.mean = mean; geometry.radius = R;
+          }
+          const mean = geometry.mean, R = geometry.radius;
+          scale = inner / (2.1 * R);
+          const cy = Math.cos(D.view3d.yaw), sy = Math.sin(D.view3d.yaw), cp = Math.cos(D.view3d.pitch), sp = Math.sin(D.view3d.pitch);
+          project = p => {
+            const x = p[a] - mean[0], y = p[b] - mean[1], z = p[c3] - mean[2];
+            return [traj.x + traj.w / 2 + (cy * x + sy * z) * scale, traj.y + traj.h / 2 - (cp * y - sp * (-sy * x + cy * z)) * scale];
+          };
+          const axisEnd = R * 0.95;
+          [[1, 0, 0, a], [0, 1, 0, b], [0, 0, 1, c3]].forEach(([ux, uy, uz, k]) => {
+            const q = C.project3d(ux * axisEnd, uy * axisEnd, uz * axisEnd, D.view3d.yaw, D.view3d.pitch);
+            const x2 = traj.x + traj.w / 2 + q[0] * scale, y2 = traj.y + traj.h / 2 - q[1] * scale;
+            out.push(`<line x1="${f(traj.x + traj.w / 2)}" y1="${f(traj.y + traj.h / 2)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${axisC}" stroke-width="1" stroke-dasharray="3 3"/>`,
+              `<text x="${f(x2 + (q[0] >= 0 ? 4 : -4))}" y="${f(y2 - 3)}" font-size="10.5" fill="${muted}" text-anchor="${q[0] >= 0 ? 'start' : 'end'}">${compName(k)}</text>`);
+          });
+        } else {
+          let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+          for (const P of pts) for (const p of P) { x0 = Math.min(x0, p[a]); x1 = Math.max(x1, p[a]); y0 = Math.min(y0, p[b]); y1 = Math.max(y1, p[b]); }
+          if (cloud.length && S.cloudFit === 'cloud') {
+            const xs = cloud.map(({c: p}) => p[a]), ys = cloud.map(({c: p}) => p[b]);
+            x0 = Math.min(x0, quantile(xs, 0.01)); x1 = Math.max(x1, quantile(xs, 0.99));
+            y0 = Math.min(y0, quantile(ys, 0.01)); y1 = Math.max(y1, quantile(ys, 0.99));
+          }
+          cx = (x0 + x1) / 2; cy = (y0 + y1) / 2;
+          scale = Math.min((traj.w - 2 * pad) / Math.max(x1 - x0, 1e-9), (traj.h - 2 * pad) / Math.max(y1 - y0, 1e-9)) / 1.08;
+          project = p => [traj.x + traj.w / 2 + (p[a] - cx) * scale, traj.y + traj.h / 2 - (p[b] - cy) * scale];
+          const zx = traj.x + traj.w / 2 - cx * scale, zy = traj.y + traj.h / 2 + cy * scale;
+          if (zx > traj.x + pad && zx < traj.x + traj.w - pad) out.push(`<line x1="${f(zx)}" x2="${f(zx)}" y1="${f(traj.y + pad)}" y2="${f(traj.y + traj.h - pad)}" stroke="${gridC}"/>`);
+          if (zy > traj.y + pad && zy < traj.y + traj.h - pad) out.push(`<line x1="${f(traj.x + pad)}" x2="${f(traj.x + traj.w - pad)}" y1="${f(zy)}" y2="${f(zy)}" stroke="${gridC}"/>`);
+          if (opts.export) out.push(`<text x="${f(traj.x + traj.w / 2)}" y="${f(traj.y + traj.h - 8)}" text-anchor="middle" font-size="11.5" fill="${ink}">${compName(a)} · ${pct(a)}</text>`,
+            `<text transform="translate(${f(traj.x + 12)},${f(traj.y + traj.h / 2)}) rotate(-90)" text-anchor="middle" font-size="11.5" fill="${ink}">${compName(b)} · ${pct(b)}</text>`);
+        }
+        out.push(`<rect x="${f(traj.x + 0.5)}" y="${f(traj.y + 0.5)}" width="${f(traj.w - 1)}" height="${f(traj.h - 1)}" rx="10" fill="none" stroke="${gridC}"/>`);
+        const screen = vis.map(({fg}) => fg.coords.map(project));
+        out.push(`<clipPath id="trajClip"><rect x="${f(traj.x + 1)}" y="${f(traj.y + 1)}" width="${f(traj.w - 2)}" height="${f(traj.h - 2)}" rx="10"/></clipPath><g clip-path="url(#trajClip)">`);
+        const cloudScreen = [];
+        if (cloud.length) {
+          const r = narrow ? 1.9 : 2.4, byGroup = new Map();
+          const canvas = !opts.export && document.createElement
+            ? (opts.trajectoryOnly && D.popLayout?.cloudCanvas) || document.createElement('canvas') : null;
+          const ctx = canvas?.getContext?.('2d');
+          if (ctx) {
+            const dpr = window.devicePixelRatio || 1;
+            const w = Math.ceil(traj.w * dpr), h = Math.ceil(traj.h * dpr);
+            if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+            else { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, w, h); }
+            canvas.style.width = traj.w + 'px'; canvas.style.height = traj.h + 'px';
+            ctx.setTransform(dpr, 0, 0, dpr, -traj.x * dpr, -traj.y * dpr);
+            ctx.globalAlpha = S.cloudAlpha;
+          }
+          let outside = 0;
+          for (const pt of cloud) {
+            const [x, y] = project(pt.c);
+            if (x < traj.x || x > traj.x + traj.w || y < traj.y || y > traj.y + traj.h) outside++;
+            const hit = {g: pt.g, t: pt.t, centre: pt.centre, id: pt.id, c: pt.c, x, y, kind: pt.kind};
+            cloudScreen.push(hit);
+            if (!byGroup.has(pt.g)) byGroup.set(pt.g, []);
+            byGroup.get(pt.g).push(hit);
+          }
+          layout.cloudOutside = outside;
+          for (const [g, points] of byGroup) {
+            if (ctx) {
+              ctx.fillStyle = g.color; ctx.beginPath();
+              for (const pt of points) cloudGlyph(ctx, pt.kind, pt.x, pt.y, r);
+              ctx.fill();
+            } else {
+              let d = '';
+              for (const pt of points) d += shapePath(pt.kind, pt.x, pt.y, r);
+              out.push(`<path d="${d}" fill="${g.color}" fill-opacity="${S.cloudAlpha}"/>`);
+            }
+          }
+          if (ctx) {
+            out.push(`<foreignObject id="cloudPixels" x="${traj.x}" y="${traj.y}" width="${traj.w}" height="${traj.h}" pointer-events="none"></foreignObject>`);
+            layout.cloudCanvas = canvas;
+          }
+        }
+        vis.forEach(({g}, vi) => {
+          const P = screen[vi];
+          if (cwIdx.length > 1) out.push(`<path d="${cwIdx.map((j, k) => `${k ? 'L' : 'M'}${f(P[j][0])} ${f(P[j][1])}`).join('')}" fill="none" stroke="${g.color}" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.28"/>`);
+          out.push(`<path d="${P.map((p, j) => `${j ? 'L' : 'M'}${f(p[0])} ${f(p[1])}`).join('')}" fill="none" stroke="${g.color}" stroke-width="2" stroke-linejoin="round"${g.dash ? ` stroke-dasharray="${g.dash}"` : ''}/>`);
+          out.push(`<circle cx="${f(P[0][0])}" cy="${f(P[0][1])}" r="3.6" fill="${bg}" stroke="${g.color}" stroke-width="1.6"/>`);
+          if (zeroIdx >= 0) out.push(`<circle cx="${f(P[zeroIdx][0])}" cy="${f(P[zeroIdx][1])}" r="4.2" fill="${g.color}" stroke="${bg}" stroke-width="1.5"/>`);
+          for (const r of refTimes) { const [x, y] = P[idxOf(r)]; out.push(`<path class="refmark" d="${shapePath(shapeFor(r, refTimes), x, y, 4.2)}" fill="${g.color}" stroke="${bg}" stroke-width="1.4"/>`); }
+          for (const m of markers) {
+            const mi = medianIdx(m, g.rows);
+            if (mi) { const [x, y] = P[mi.j]; out.push(`<path d="M${f(x)} ${f(y - 4.5)}l4.5 4.5l-4.5 4.5l-4.5 -4.5z" fill="${paint(m.c)}" stroke="${bg}" stroke-width="1"/>`); }
+          }
         });
-      } else {
-        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
-        for (const P of pts) for (const p of P) { x0 = Math.min(x0, p[a]); x1 = Math.max(x1, p[a]); y0 = Math.min(y0, p[b]); y1 = Math.max(y1, p[b]); }
-        if (cloud.length && S.cloudFit === 'cloud') {
-          const xs = cloud.map(({c: p}) => p[a]), ys = cloud.map(({c: p}) => p[b]);
-          x0 = Math.min(x0, quantile(xs, 0.01)); x1 = Math.max(x1, quantile(xs, 0.99));
-          y0 = Math.min(y0, quantile(ys, 0.01)); y1 = Math.max(y1, quantile(ys, 0.99));
+        out.push('</g>');
+        if (screen.length) {
+          const lab = (t, j) => { const [x, y] = screen[0][j]; return `<text x="${f(x + 7)}" y="${f(y - 6)}" font-size="10" fill="${ink}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${t === 0 ? 't = 0' : `${C.fmtNum(t)} s`}</text>`; };
+          for (const r of refTimes) out.push(lab(r, idxOf(r)));
         }
-        cx = (x0 + x1) / 2; cy = (y0 + y1) / 2;
-        scale = Math.min((traj.w - 2 * pad) / Math.max(x1 - x0, 1e-9), (traj.h - 2 * pad) / Math.max(y1 - y0, 1e-9)) / 1.08;
-        project = p => [traj.x + traj.w / 2 + (p[a] - cx) * scale, traj.y + traj.h / 2 - (p[b] - cy) * scale];
-        const zx = traj.x + traj.w / 2 - cx * scale, zy = traj.y + traj.h / 2 + cy * scale;
-        if (zx > traj.x + pad && zx < traj.x + traj.w - pad) out.push(`<line x1="${f(zx)}" x2="${f(zx)}" y1="${f(traj.y + pad)}" y2="${f(traj.y + traj.h - pad)}" stroke="${gridC}"/>`);
-        if (zy > traj.y + pad && zy < traj.y + traj.h - pad) out.push(`<line x1="${f(traj.x + pad)}" x2="${f(traj.x + traj.w - pad)}" y1="${f(zy)}" y2="${f(zy)}" stroke="${gridC}"/>`);
-        if (opts.export) out.push(`<text x="${f(traj.x + traj.w / 2)}" y="${f(traj.y + traj.h - 8)}" text-anchor="middle" font-size="11.5" fill="${ink}">${compName(a)} · ${pct(a)}</text>`,
-          `<text transform="translate(${f(traj.x + 12)},${f(traj.y + traj.h / 2)}) rotate(-90)" text-anchor="middle" font-size="11.5" fill="${ink}">${compName(b)} · ${pct(b)}</text>`);
+        const unitWord = D.probeShown && D.probeShown.unit === 'event' ? 'events' : 'trials';
+        out.push(`<text x="${f(traj.x + 10)}" y="${f(traj.y + 17)}" font-size="10.5" fill="${muted}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">○ start${zeroIdx >= 0 ? ' · ● t = 0' : ''}${refTimes.map(r => ` · ${SHAPE_GLYPH[shapeFor(r, refTimes)]} ${C.fmtNum(r)} s`).join('')}${markers.length ? ' · ◆ marker median' : ''}</text>`);
+        if (cloud.length && (opts.export || layout.cloudOutside)) out.push(`<text x="${f(traj.x + 10)}" y="${f(traj.y + 31)}" font-size="10.5" fill="${muted}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${opts.export ? `small shapes: single ${unitWord}, centred on the large ones${layout.cloudOutside ? ` · ${layout.cloudOutside} beyond the frame` : ''}` : `${layout.cloudOutside} ${unitWord} beyond the frame`}</text>`);
+        else if (S.cloud && D.probePending) out.push(`<text x="${f(traj.x + 10)}" y="${f(traj.y + 31)}" font-size="10.5" fill="${muted}">loading single ${S.weight === 'trial' ? 'trials' : 'events'}…</text>`);
+        layout.traj = {box: traj, screen, project, three, cloud: cloudScreen};
+        if (!opts.export) out.push(`<rect class="hit" data-kind="traj" x="${f(traj.x)}" y="${f(traj.y)}" width="${f(traj.w)}" height="${f(traj.h)}" fill="transparent"${three ? ' style="touch-action:none;cursor:grab"' : ''}/>`);
       }
-      out.push(`<rect x="${f(traj.x + 0.5)}" y="${f(traj.y + 0.5)}" width="${f(traj.w - 1)}" height="${f(traj.h - 1)}" rx="10" fill="none" stroke="${gridC}"/>`);
-      const screen = vis.map(({fg}) => fg.coords.map(project));
-      out.push(`<clipPath id="trajClip"><rect x="${f(traj.x + 1)}" y="${f(traj.y + 1)}" width="${f(traj.w - 2)}" height="${f(traj.h - 2)}" rx="10"/></clipPath><g clip-path="url(#trajClip)">`);
-      const cloudScreen = [];
-      if (cloud.length) {
-        const r = narrow ? 1.9 : 2.4, byGroup = new Map();
-        let outside = 0;
-        for (const pt of cloud) {
-          const [x, y] = project(pt.c);
-          if (x < traj.x || x > traj.x + traj.w || y < traj.y || y > traj.y + traj.h) outside++;
-          cloudScreen.push({...pt, x, y});
-          byGroup.set(pt.g, (byGroup.get(pt.g) || '') + shapePath(shapeFor(pt.t, refTimes), x, y, r));
-        }
-        layout.cloudOutside = outside;
-        for (const [g, d] of byGroup) out.push(`<path d="${d}" fill="${g.color}" fill-opacity="${S.cloudAlpha}"/>`);
-      }
-      vis.forEach(({g}, vi) => {
-        const P = screen[vi];
-        if (cwIdx.length > 1) out.push(`<path d="${cwIdx.map((j, k) => `${k ? 'L' : 'M'}${f(P[j][0])} ${f(P[j][1])}`).join('')}" fill="none" stroke="${g.color}" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.28"/>`);
-        out.push(`<path d="${P.map((p, j) => `${j ? 'L' : 'M'}${f(p[0])} ${f(p[1])}`).join('')}" fill="none" stroke="${g.color}" stroke-width="2" stroke-linejoin="round"${g.dash ? ` stroke-dasharray="${g.dash}"` : ''}/>`);
-        out.push(`<circle cx="${f(P[0][0])}" cy="${f(P[0][1])}" r="3.6" fill="${bg}" stroke="${g.color}" stroke-width="1.6"/>`);
-        if (zeroIdx >= 0) out.push(`<circle cx="${f(P[zeroIdx][0])}" cy="${f(P[zeroIdx][1])}" r="4.2" fill="${g.color}" stroke="${bg}" stroke-width="1.5"/>`);
-        for (const r of refTimes) { const [x, y] = P[idxOf(r)]; out.push(`<path class="refmark" d="${shapePath(shapeFor(r, refTimes), x, y, 4.2)}" fill="${g.color}" stroke="${bg}" stroke-width="1.4"/>`); }
-        for (const m of markers) {
-          const mi = medianIdx(m, g.rows);
-          if (mi) { const [x, y] = P[mi.j]; out.push(`<path d="M${f(x)} ${f(y - 4.5)}l4.5 4.5l-4.5 4.5l-4.5 -4.5z" fill="${paint(m.c)}" stroke="${bg}" stroke-width="1"/>`); }
-        }
-      });
-      out.push('</g>');
-      if (screen.length) {
-        const lab = (t, j) => { const [x, y] = screen[0][j]; return `<text x="${f(x + 7)}" y="${f(y - 6)}" font-size="10" fill="${ink}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${t === 0 ? 't = 0' : `${C.fmtNum(t)} s`}</text>`; };
-        for (const r of refTimes) out.push(lab(r, idxOf(r)));
-      }
-      const unitWord = D.probeShown && D.probeShown.unit === 'event' ? 'events' : 'trials';
-      out.push(`<text x="${f(traj.x + 10)}" y="${f(traj.y + 17)}" font-size="10.5" fill="${muted}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">○ start${zeroIdx >= 0 ? ' · ● t = 0' : ''}${refTimes.map(r => ` · ${SHAPE_GLYPH[shapeFor(r, refTimes)]} ${C.fmtNum(r)} s`).join('')}${markers.length ? ' · ◆ marker median' : ''}</text>`);
-      if (cloud.length && (opts.export || layout.cloudOutside)) out.push(`<text x="${f(traj.x + 10)}" y="${f(traj.y + 31)}" font-size="10.5" fill="${muted}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${opts.export ? `small shapes: single ${unitWord}, centred on the large ones${layout.cloudOutside ? ` · ${layout.cloudOutside} beyond the frame` : ''}` : `${layout.cloudOutside} ${unitWord} beyond the frame`}</text>`);
-      else if (S.cloud && D.probePending) out.push(`<text x="${f(traj.x + 10)}" y="${f(traj.y + 31)}" font-size="10.5" fill="${muted}">loading single ${S.weight === 'trial' ? 'trials' : 'events'}…</text>`);
-      layout.traj = {box: traj, screen, project, three, cloud: cloudScreen};
-      if (!opts.export) out.push(`<rect class="hit" data-kind="traj" x="${f(traj.x)}" y="${f(traj.y)}" width="${f(traj.w)}" height="${f(traj.h)}" fill="transparent"${three ? ' style="touch-action:none;cursor:grab"' : ''}/>`);
-    }
 
-    // ---- component time courses
-    {
-      const ml = 46, x0 = tc.x + ml, x1 = tc.x + tc.w - (tcScroll ? 16 : 8), pw = x1 - x0, py = tc.y + tcHead;
-      const X = t => x0 + (t - pre) / (post - pre) * pw;
-      const panels = [], po = tcScroll ? [] : out;
-      for (let k = 0; k < K; k++) {
-        const y0 = py + k * tcPanel, y1 = y0 + tcPanel - 10;
-        let lo = Infinity, hi = -Infinity;
-        for (const {fg} of vis) for (const p of fg.coords) { lo = Math.min(lo, p[k]); hi = Math.max(hi, p[k]); }
-        if (!Number.isFinite(lo)) { lo = -1; hi = 1; }
-        const padY = (hi - lo) * 0.1 || 1; lo -= padY; hi += padY;
-        const Y = v => y1 - (v - lo) / (hi - lo) * (y1 - y0);
-        panels.push({k, y0, y1, Y});
-        po.push(`<rect x="${f(X(Math.max(pre, M.cw[0])))}" y="${f(y0)}" width="${f(X(Math.min(post, M.cw[1])) - X(Math.max(pre, M.cw[0])))}" height="${f(y1 - y0)}" fill="${windowC}" opacity="${isDark() ? 0.5 : 0.55}"/>`);
-        if (lo < 0 && hi > 0) po.push(`<line x1="${f(x0)}" x2="${f(x1)}" y1="${f(Y(0))}" y2="${f(Y(0))}" stroke="${gridC}" stroke-width="1.2"/>`);
-        if (pre < 0 && post > 0) po.push(`<line x1="${f(X(0))}" x2="${f(X(0))}" y1="${f(y0)}" y2="${f(y1)}" stroke="${ink}" stroke-dasharray="2 3" opacity="0.6"/>`);
-        for (const r of S.refs) if (r > pre && r < post) po.push(`<line x1="${f(X(r))}" x2="${f(X(r))}" y1="${f(y0)}" y2="${f(y1)}" stroke="${muted}" stroke-dasharray="5 3"/>`);
-        if (S.medians) for (const m of markers) {
-          const mi = medianIdx(m, vis.flatMap(({g}) => g.rows));
-          if (mi) po.push(`<line x1="${f(X(mi.t))}" x2="${f(X(mi.t))}" y1="${f(y0)}" y2="${f(y1)}" stroke="${paint(m.c)}" stroke-width="1.1" stroke-dasharray="4 3"/>`);
+      if (opts.trajectoryOnly) return;
+      if (!opts.export) out.push('</g>');
+      // ---- component time courses
+      {
+        const ml = 46, x0 = tc.x + ml, x1 = tc.x + tc.w - (tcScroll ? 16 : 8), pw = x1 - x0, py = tc.y + tcHead;
+        const X = t => x0 + (t - pre) / (post - pre) * pw;
+        const panels = [], po = tcScroll ? [] : out;
+        for (let k = 0; k < K; k++) {
+          const y0 = py + k * tcPanel, y1 = y0 + tcPanel - 10;
+          let lo = Infinity, hi = -Infinity;
+          for (const {fg} of vis) for (const p of fg.coords) { lo = Math.min(lo, p[k]); hi = Math.max(hi, p[k]); }
+          if (!Number.isFinite(lo)) { lo = -1; hi = 1; }
+          const padY = (hi - lo) * 0.1 || 1; lo -= padY; hi += padY;
+          const Y = v => y1 - (v - lo) / (hi - lo) * (y1 - y0);
+          panels.push({k, y0, y1, Y});
+          po.push(`<rect x="${f(X(Math.max(pre, M.cw[0])))}" y="${f(y0)}" width="${f(X(Math.min(post, M.cw[1])) - X(Math.max(pre, M.cw[0])))}" height="${f(y1 - y0)}" fill="${windowC}" opacity="${isDark() ? 0.5 : 0.55}"/>`);
+          if (lo < 0 && hi > 0) po.push(`<line x1="${f(x0)}" x2="${f(x1)}" y1="${f(Y(0))}" y2="${f(Y(0))}" stroke="${gridC}" stroke-width="1.2"/>`);
+          if (pre < 0 && post > 0) po.push(`<line x1="${f(X(0))}" x2="${f(X(0))}" y1="${f(y0)}" y2="${f(y1)}" stroke="${ink}" stroke-dasharray="2 3" opacity="0.6"/>`);
+          for (const r of S.refs) if (r > pre && r < post) po.push(`<line x1="${f(X(r))}" x2="${f(X(r))}" y1="${f(y0)}" y2="${f(y1)}" stroke="${muted}" stroke-dasharray="5 3"/>`);
+          if (S.medians) for (const m of markers) {
+            const mi = medianIdx(m, vis.flatMap(({g}) => g.rows));
+            if (mi) po.push(`<line x1="${f(X(mi.t))}" x2="${f(X(mi.t))}" y1="${f(y0)}" y2="${f(y1)}" stroke="${paint(m.c)}" stroke-width="1.1" stroke-dasharray="4 3"/>`);
+          }
+          for (const {g, fg} of vis) po.push(`<path d="${fg.coords.map((p, j) => `${j ? 'L' : 'M'}${f(X(times[j]))} ${f(Y(p[k]))}`).join('')}" fill="none" stroke="${g.color}" stroke-width="1.8" stroke-linejoin="round"${g.dash ? ` stroke-dasharray="${g.dash}"` : ''}/>`);
+          po.push(`<line x1="${f(x0)}" x2="${f(x0)}" y1="${f(y0)}" y2="${f(y1)}" stroke="${axisC}"/>`);
+          po.push(`<text x="${f(x0 + 6)}" y="${f(y0 + 12)}" font-size="11" font-weight="600" fill="${ink}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${compName(k)} <tspan font-weight="400" fill="${muted}">${pct(k)}</tspan></text>`);
+          for (const v of niceTicks(lo, hi, 2)) po.push(`<text x="${f(x0 - 5)}" y="${f(Y(v) + 3.5)}" text-anchor="end" font-size="9.5" fill="${muted}">${C.fmtNum(v)}</text>`);
+          if (!opts.export) po.push(`<rect class="hit" data-kind="tc" data-k="${k}" x="${f(x0)}" y="${f(y0)}" width="${f(pw)}" height="${f(tcPanel)}" fill="transparent"/>`);
         }
-        for (const {g, fg} of vis) po.push(`<path d="${fg.coords.map((p, j) => `${j ? 'L' : 'M'}${f(X(times[j]))} ${f(Y(p[k]))}`).join('')}" fill="none" stroke="${g.color}" stroke-width="1.8" stroke-linejoin="round"${g.dash ? ` stroke-dasharray="${g.dash}"` : ''}/>`);
-        po.push(`<line x1="${f(x0)}" x2="${f(x0)}" y1="${f(y0)}" y2="${f(y1)}" stroke="${axisC}"/>`);
-        po.push(`<text x="${f(x0 + 6)}" y="${f(y0 + 12)}" font-size="11" font-weight="600" fill="${ink}" stroke="${bg}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${compName(k)} <tspan font-weight="400" fill="${muted}">${pct(k)}</tspan></text>`);
-        for (const v of niceTicks(lo, hi, 2)) po.push(`<text x="${f(x0 - 5)}" y="${f(Y(v) + 3.5)}" text-anchor="end" font-size="9.5" fill="${muted}">${C.fmtNum(v)}</text>`);
-        if (!opts.export) po.push(`<rect class="hit" data-kind="tc" data-k="${k}" x="${f(x0)}" y="${f(y0)}" width="${f(pw)}" height="${f(tcPanel)}" fill="transparent"/>`);
+        const yb = py + tcShown * tcPanel - 10;
+        if (tcScroll) {
+          // The box ends on the axis line, so scrolled to the end it shows the last panels exactly.
+          const vw = tc.w - 10, fullH = K * tcPanel - 10;
+          out.push(`<text id="tcRange" x="${f(x0)}" y="${f(tc.y + 11)}" font-size="10.5" fill="${muted}">${compName(0)}–${compName(tcShown - 1)} of ${K}</text>`);
+          tcOverlay = `<div class="tc-scroll" style="left:${f(tc.x)}px;top:${f(py)}px;width:${f(tc.w)}px;height:${f(yb - py)}px">` +
+            `<svg xmlns="http://www.w3.org/2000/svg" width="${f(vw)}" height="${f(fullH)}" viewBox="${f(tc.x)} ${f(py)} ${f(vw)} ${f(fullH)}" font-family="${font}">` +
+            `${po.join('')}<g id="tcCursor" pointer-events="none"></g><g id="tcHover" pointer-events="none"></g></svg></div>`;
+        }
+        out.push(`<line x1="${f(x0)}" x2="${f(x1)}" y1="${f(yb)}" y2="${f(yb)}" stroke="${axisC}"/>`);
+        for (const v of niceTicks(pre, post, Math.max(3, Math.round(pw / 80)))) out.push(`<text x="${f(X(v))}" y="${f(yb + 14)}" text-anchor="middle" font-size="10" fill="${muted}">${C.fmtNum(v)}</text>`);
+        out.push(`<text x="${f((x0 + x1) / 2)}" y="${f(yb + 29)}" text-anchor="middle" font-size="11.5" fill="${ink}">time from ${esc(eventLabel(S.align))} (s)</text>`);
+        layout.tc = {box: tc, x0, x1, X, panels, scroll: tcScroll, shown: tcShown, panelH: tcPanel};
       }
-      const yb = py + tcShown * tcPanel - 10;
-      if (tcScroll) {
-        // The box ends on the axis line, so scrolled to the end it shows the last panels exactly.
-        const vw = tc.w - 10, fullH = K * tcPanel - 10;
-        out.push(`<text id="tcRange" x="${f(x0)}" y="${f(tc.y + 11)}" font-size="10.5" fill="${muted}">${compName(0)}–${compName(tcShown - 1)} of ${K}</text>`);
-        tcOverlay = `<div class="tc-scroll" style="left:${f(tc.x)}px;top:${f(py)}px;width:${f(tc.w)}px;height:${f(yb - py)}px">` +
-          `<svg xmlns="http://www.w3.org/2000/svg" width="${f(vw)}" height="${f(fullH)}" viewBox="${f(tc.x)} ${f(py)} ${f(vw)} ${f(fullH)}" font-family="${font}">` +
-          `${po.join('')}<g id="tcCursor" pointer-events="none"></g><g id="tcHover" pointer-events="none"></g></svg></div>`;
+      if (!narrow && !opts.export) {
+        const sx = traj.x + traj.w + gap / 2, sy = top + Math.min(trajS, tcH) / 2;
+        out.push(`<rect class="hit split" data-kind="split" x="${f(traj.x + traj.w)}" y="${f(top)}" width="${gap}" height="${f(row1)}" fill="transparent"/>`,
+          `<rect class="grip" x="${f(sx - 1.5)}" y="${f(sy - 20)}" width="3" height="40" rx="1.5" fill="${axisC}" pointer-events="none"/>`);
       }
-      out.push(`<line x1="${f(x0)}" x2="${f(x1)}" y1="${f(yb)}" y2="${f(yb)}" stroke="${axisC}"/>`);
-      for (const v of niceTicks(pre, post, Math.max(3, Math.round(pw / 80)))) out.push(`<text x="${f(X(v))}" y="${f(yb + 14)}" text-anchor="middle" font-size="10" fill="${muted}">${C.fmtNum(v)}</text>`);
-      out.push(`<text x="${f((x0 + x1) / 2)}" y="${f(yb + 29)}" text-anchor="middle" font-size="11.5" fill="${ink}">time from ${esc(eventLabel(S.align))} (s)</text>`);
-      layout.tc = {box: tc, x0, x1, X, panels, scroll: tcScroll, shown: tcShown, panelH: tcPanel};
-    }
-    if (!narrow && !opts.export) {
-      const sx = traj.x + traj.w + gap / 2, sy = top + Math.min(trajS, tcH) / 2;
-      out.push(`<rect class="hit split" data-kind="split" x="${f(traj.x + traj.w)}" y="${f(top)}" width="${gap}" height="${f(row1)}" fill="transparent"/>`,
-        `<rect class="grip" x="${f(sx - 1.5)}" y="${f(sy - 20)}" width="3" height="40" rx="1.5" fill="${axisC}" pointer-events="none"/>`);
     }
 
     // ---- heatmap + loadings
+    if (!opts.export && !opts.heatOnly) out.push('<g id="popHeatLayer">');
     const hg = heatGroupIndex(M, fit);
     if (hg) {
       const order = neuronOrder(fit, hg.gi);
@@ -2860,6 +3304,9 @@
       if (!opts.export) out.push(`<rect class="hit" data-kind="heat" style="cursor:pointer" aria-label="Double-click neuron row to open raster" x="${f(x0)}" y="${f(heat.y)}" width="${f(pw)}" height="${f(heat.h)}" fill="transparent"/>`,
         `<rect class="hit" data-kind="load" style="cursor:pointer" aria-label="Double-click loading bar to open raster" x="${f(load.x)}" y="${f(load.y)}" width="${f(load.w)}" height="${f(load.h)}" fill="transparent"/>`);
     }
+
+    if (opts.heatOnly) return {svg: out.join(''), layout};
+    if (!opts.export) out.push('</g>');
 
     // ---- variance explained and diagnostics
     {
@@ -2916,15 +3363,27 @@
     const L = D.popLayout, layer = document.getElementById('cursorLayer'), tcLayer = document.getElementById('tcCursor');
     if (!L || !layer) return;
     const j = D.cursor;
-    if (j === null || j === undefined || j >= L.n) { layer.innerHTML = ''; if (tcLayer) tcLayer.innerHTML = ''; $('cursorOut').textContent = 't —'; return; }
-    const bg = figVar('--fig-bg'), t = L.times[j];
-    let html = '';
-    L.vis.forEach(({g}, vi) => { const p = L.traj.screen[vi][j]; html += `<circle cx="${f1(p[0])}" cy="${f1(p[1])}" r="5.2" fill="${g.color}" stroke="${bg}" stroke-width="2"/>`; });
-    const x = L.tc.X(t);
-    const tcLine = `<line x1="${f1(x)}" x2="${f1(x)}" y1="${f1(L.tc.panels[0].y0)}" y2="${f1(L.tc.panels[L.tc.panels.length - 1].y1)}" stroke="${figVar('--accent')}" stroke-width="1.4"/>`;
-    if (L.tc.scroll && tcLayer) tcLayer.innerHTML = tcLine; else html += tcLine;
-    if (L.heat) html += `<line x1="${f1(L.heat.X(t))}" x2="${f1(L.heat.X(t))}" y1="${f1(L.heat.box.y)}" y2="${f1(L.heat.box.y + L.heat.box.h)}" stroke="${figVar('--accent')}" stroke-width="1.4"/>`;
-    layer.innerHTML = html;
+    if (j === null || j === undefined || j >= L.n) {
+      if (L.cursorNodes) { layer.innerHTML = ''; if (tcLayer) tcLayer.innerHTML = ''; L.cursorNodes = null; }
+      $('cursorOut').textContent = 't —'; return;
+    }
+    const t = L.times[j];
+    const line = (id, top, bottom) => `<line id="${id}" y1="${f1(top)}" y2="${f1(bottom)}" stroke="${figVar('--accent')}" stroke-width="1.4"/>`;
+    if (!L.cursorNodes || L.cursorNodes.layer !== layer) {
+      let html = L.vis.map(({g}, i) => `<circle id="cursorDot${i}" r="5.2" fill="${g.color}" stroke="${figVar('--fig-bg')}" stroke-width="2"/>`).join('');
+      const tc = line('cursorTimeLine', L.tc.panels[0].y0, L.tc.panels[L.tc.panels.length - 1].y1);
+      if (L.tc.scroll && tcLayer) tcLayer.innerHTML = tc; else html += tc;
+      if (L.heat) html += line('cursorHeatLine', L.heat.box.y, L.heat.box.y + L.heat.box.h);
+      layer.innerHTML = html;
+      L.cursorNodes = {layer, dots: L.vis.map((_, i) => $('cursorDot' + i)), time: $('cursorTimeLine'), heat: L.heat && $('cursorHeatLine')};
+    }
+    const nodes = L.cursorNodes;
+    nodes.dots.forEach((dot, i) => {
+      const p = L.traj.screen[i][j]; dot?.setAttribute('cx', f1(p[0])); dot?.setAttribute('cy', f1(p[1]));
+    });
+    const moveLine = (el, x) => { const v = f1(x); el.setAttribute('x1', v); el.setAttribute('x2', v); };
+    if (nodes.time) moveLine(nodes.time, L.tc.X(t));
+    if (nodes.heat) moveLine(nodes.heat, L.heat.X(t));
     $('cursorOut').textContent = `t ${t >= 0 ? '+' : ''}${C.fmtNum(t, 2)} s`;
   }
   function stopPlay() { clearInterval(D.playTimer); D.playTimer = 0; const b = $('playBtn'); if (b) b.textContent = '▶'; }
@@ -2968,6 +3427,7 @@
   const fitGroupsText = () => (S.fitGroups === null ? 'all groups' : `${S.fitGroups.length} group${S.fitGroups.length === 1 ? '' : 's'}`);
 
   function popEmpty(title, lines, buttons) {
+    cancelPopulationReads();
     $('figure').innerHTML = ''; $('figure').classList.remove('stale'); $('popToolbar').hidden = true; $('figOverlay').hidden = true;
     D.popLayout = null; D.popFit = null; D.popModelKey = null; D.navOrder = null;
     for (const id of ['heatGroup', 'heatCompare']) { $(id).innerHTML = ''; $(id).disabled = true; }
@@ -2981,7 +3441,11 @@
     renderRosterSection();
     let M = buildPopModel();
     if (!D.popLayout) $('popToolbar').hidden = true;
-    if (!M) { if (fig.querySelector('svg')) fig.classList.add('stale'); else showLoading('Loading…', ''); return; }
+    if (!M) {
+      cancelPopulationReads();
+      if (fig.querySelector('svg')) fig.classList.add('stale'); else showLoading('Loading…', '');
+      return;
+    }
     const presetButtons = rosterPresetList().slice(0, 5).map((p, i) => `<button type="button" class="${i ? 'small' : 'primary'}" data-act="rp:${esc(p.id)}">${esc(p.label)}${p.ids ? ` · ${p.ids.length}` : ''}</button>`).join('') +
       '<button type="button" class="small" data-act="choose">Choose neurons…</button>';
     if (M.needRoster) {
@@ -3017,7 +3481,9 @@
     try { req = fitRequest(M); }
     catch (e) { popEmpty('Training selection is not supported', [esc(e.message)], ''); return; }
     const key = populationFitKey(req);
-    const fit = D.fits.get(key);
+    if (D.fitPending && D.fitPending !== key) { cancelRead(populationReads, 'popfit'); D.fitPending = null; }
+    if (D.probePending && D.popKey !== key) { cancelRead(populationReads, 'popprobe'); D.probePending = null; }
+    const fit = cacheGet(D.fits, key);
     if (!fit) {
       const err = D.fitErrors.get(key);
       if (err) { popEmpty('The fit did not run', [esc(err)], '<button type="button" class="small" data-act="refit">Try again</button>'); return; }
@@ -3040,6 +3506,8 @@
     }
     D.popFit = fit; D.popKey = key; D.popReq = req; D.popModelKey = popModelKey();
     D.probeShown = null;
+    const neededProbe = S.cloud && `${key}|${cloudTimes(fit).join(',')}`;
+    if (D.probePending && D.probePending !== neededProbe) { cancelRead(populationReads, 'popprobe'); D.probePending = null; }
     if (S.cloud) {
       const probeTimes = cloudTimes(fit);
       if (probeTimes.length) {
@@ -3056,16 +3524,41 @@
     drawCursor();
     D.figMeta.method = `${fit.scope} · condition means per group, ${S.method === 'tdr' ? `one axis per factor: regression of single-event rates on the factors (world coded ${S.worldCoding === 'steps' ? 'as PP→PM and PM→MM steps' : 'PP −1, PM 0, MM +1'}; other categories effect-coded), read at each factor's peak time, denoised in the leading PC subspace and orthogonalised by QR` : `one joint ${S.method.toUpperCase()} basis (sklearn, as the classic workspace) · component signs set so each component's largest loading is positive`}`;
   }
+  function popStaticKey() {
+    return JSON.stringify([S.popSplit, S.refs, S.medians, isDark()]);
+  }
+  function popCameraKey() {
+    return JSON.stringify([D.view3d.yaw, D.view3d.pitch, S.axes, S.dims, S.cloudAlpha, S.cloudFit]);
+  }
+  function popHeatKey() {
+    return JSON.stringify([S.heatNorm, S.nsort, S.heatGroup, S.heatCompare]);
+  }
   function rerenderPopFigure() {
     const M = D.popModel, fit = D.popFit;
     if (!popFitIsCurrent()) return;
     const width = D.figMeta ? D.figMeta.width : 800;
+    const L = D.popLayout, layer = $('popTrajLayer');
+    if (layer && L?.fit === fit && L.model === M && L.width === width && L.staticKey === popStaticKey()) {
+      if (L.heatKey !== popHeatKey() && $('popHeatLayer')) {
+        const {svg, layout} = popFigureSVG(M, fit, width, {heatOnly: true});
+        $('popHeatLayer').innerHTML = svg;
+        L.heat = layout.heat; L.load = layout.load; L.heatKey = layout.heatKey;
+      }
+      if (L.cameraKey === popCameraKey()) { drawCursor(); return; }
+      const {svg, layout} = popFigureSVG(M, fit, width, {trajectoryOnly: true});
+      layer.innerHTML = svg;
+      if (layout.cloudCanvas) $('cloudPixels').appendChild(layout.cloudCanvas);
+      L.cameraKey = layout.cameraKey; L.cloudCanvas = layout.cloudCanvas; L.traj = layout.traj; L.vis = layout.vis; L.cloudOutside = layout.cloudOutside;
+      drawCursor(); return;
+    }
     const {svg, layout} = popFigureSVG(M, fit, width);
     mountPopFigure($('figure'), svg, layout); drawCursor();
   }
   // Redraws keep the time-course box where it was scrolled to.
   function mountPopFigure(fig, svg, layout) {
-    fig.innerHTML = svg; D.popLayout = layout; $('popToolbar').hidden = false;
+    fig.innerHTML = svg;
+    if (layout.cloudCanvas) $('cloudPixels').appendChild(layout.cloudCanvas);
+    D.popLayout = layout; $('popToolbar').hidden = false;
     placePopOverlay();
     const box = fig.querySelector('.tc-scroll');
     if (box) { box.scrollTop = D.tcScroll || 0; tcRangeLabel(box); }
@@ -3255,6 +3748,7 @@
   function setMode(mode) {
     if (S.mode === mode) return;
     stopPlay(); hideTip();
+    resetPrediction(); cancelPopulationReads();
     S.mode = mode;
     applyMode(); closeSheet();
     $('empty').hidden = true;
@@ -3280,7 +3774,12 @@
     if (!D.summary) return {tool: `electro_gui ${VERSION}`, session: S.session, ready: false, error: D.fatal || null};
     const pop = S.mode === 'population', M = pop ? D.popModel : D.model;
     const groups = M && M.visible ? M.visible.map(g => ({key: g.key, label: g.label, events: g.rows.length, ...(g.sample ? {sample: g.sample} : {})})) : [];
-    const trials = new Set(); if (M && M.visible) M.visible.forEach(g => g.rows.forEach(i => trials.add(M.T.trial[i])));
+    let trialCount = M?.trialCount;
+    if (trialCount === undefined && M?.visible) {
+      const trials = new Set();
+      for (const g of M.visible) for (const i of g.rows) trials.add(M.T.trial[i]);
+      trialCount = trials.size;
+    }
     const excl = M && M.excl ? {filtered: M.filtered || 0, yoked: M.yoked || 0, outside_trials: M.excl[1] + M.excl[2], window: M.excl[3],
       hidden: M.grouping ? M.grouping.groups.filter(g => g.hidden).reduce((a, g) => a + g.rows.length, 0) : 0} : null;
     const u = !pop && M ? M.unit : null;
@@ -3289,7 +3788,7 @@
       session: D.summary.session_id, source: {path: D.summary.source.path || null, sha256: D.summary.source.sha256 || null},
       alignment: {key: S.align, label: eventLabel(S.align)},
       ...(pop ? {neurons: S.roster.length, method: S.method} : {unit: u ? {id: u.id, peak_channel: u.peak_channel ?? null, area: u.area || null, quality: u.quality || null} : {id: S.unit}}),
-      counts: M && M.visible ? {events: groups.reduce((a, g) => a + g.events, 0), trials: trials.size, excluded: excl} : null,
+      counts: M && M.visible ? {events: groups.reduce((a, g) => a + g.events, 0), trials: trialCount, excluded: excl} : null,
       groups, title: $('title').textContent, caption: D.figMeta ? D.figMeta.subtitle || '' : '', method_note: D.figMeta ? D.figMeta.method || '' : '',
       settings: {policy: S.policy, window_s: S.win, count_window_s: S.cw, bin_ms: Math.round(S.bin * 1000), sigma_ms: Math.round(S.sigma * 1000),
         weight: S.weight, error: S.err, color: S.color, style: S.style, panel: S.panel, filters: S.filters, sort: pop ? S.nsort : S.sort},
@@ -3449,8 +3948,7 @@
   function resetPsthSplit() {
     const before = psthHeight(narrowFig());
     S.psthH = DEFAULTS.psthH;
-    if (fitsWindow()) { D.fitPasses = 0; D.fitPrev = null; }  // the fit refills whatever the PSTH gave back
-    else setRasterPx(rasterHeight(narrowFig()) + before - psthHeight(narrowFig()));
+    if (!fitsWindow()) setRasterPx(rasterHeight(narrowFig()) + before - psthHeight(narrowFig()));
     changed();
   }
 
@@ -3641,8 +4139,24 @@
     }
     if (!B.trials.n) { fig.innerHTML = '<p class="bt-note">No trials with recorded times in this session.</p>'; D.btLayout = null; return; }
     const width = Math.max(260, Math.floor(fig.clientWidth || $('stage').clientWidth - 36));
+    const key = JSON.stringify([S.unit, S.align, btCentre(B), S.btN, width, S.yoke, yokeRange()?.key, isDark(), D.trainErrors.get(S.unit)]);
+    const tab = tableFor(), train = D.trains.get(S.unit);
+    const previous = D.btLayout;
+    if (previous && previous.key === key && previous.behavior === B && previous.T === tab && previous.train === train) {
+      const model = D.model?.T === tab ? D.model : null;
+      const owner = rowOwners(model);
+      if (previous.model === D.model || previous.ticks.every(t => t.color === (model?.visible[owner[t.i]]?.color || null))) {
+        previous.model = D.model; drawBehaviorPin(); return;
+      }
+    }
     const {svg, layout} = behaviorSVG(B, width);
-    fig.innerHTML = svg;
+    Object.assign(layout, {key, behavior: B, train, model: D.model});
+    const view = $('btViewport'), selection = $('btOverviewView');
+    if (D.btLayout && D.btLayout.overview === D.behaviorOverview && view && selection) {
+      view.innerHTML = layout.viewport; selection.innerHTML = layout.selection;
+    } else fig.innerHTML = svg;
+    layout.overview = D.behaviorOverview;
+    delete layout.viewport; delete layout.selection;
     D.btLayout = layout;
     const n = B.trials.n;
     $('btN').max = String(n);
@@ -3731,8 +4245,8 @@
       const paths = new Map();
       for (let i = i0; i < i1; i += stride) {
         const gi = owner ? owner[i] : -1, x = X(Tab.t[i]);
-        ticks.push({i, x});
         const c = gi >= 0 ? D.model.visible[gi].color : null;
+        ticks.push({i, x, color: c});
         paths.set(c, (paths.get(c) || '') + (c ? `M${f(x)} ${f(eTop + 1)}v${evH - 2}` : `M${f(x)} ${f(eTop + 5)}v${evH - 10}`));
       }
       for (const [c, d] of paths) out.push(c ? `<path d="${d}" stroke="${c}" stroke-width="1.2"/>` : `<path d="${d}" stroke="${muted}" stroke-width="1" opacity="0.45"/>`);
@@ -3746,11 +4260,13 @@
       const W = Math.max(1, Math.round(plotW)), SHADES = 5;
       const {counts, ref, n} = C.spikeColumns(train, V.t0, V.t1, W);
       spikeRate = n / span;
+      if (D.spikeGlyphs?.width !== width) D.spikeGlyphs = {width, paths: Array.from({length: W}, (_, c) =>
+        `M${f(x0 + (c + 0.5) * plotW / W)} ${f(sTop + 1)}v${spH - 2}`)};
       const shade = Array(SHADES + 1).fill('');
       for (let c = 0; c < W; c++) {
         if (!counts[c]) continue;
         const k = Math.min(SHADES, Math.ceil(counts[c] / ref * SHADES));
-        shade[k] += `M${f(x0 + (c + 0.5) * plotW / W)} ${f(sTop + 1)}v${spH - 2}`;
+        shade[k] += D.spikeGlyphs.paths[c];
       }
       for (let k = 1; k <= SHADES; k++) if (shade[k]) out.push(`<path d="${shade[k]}" stroke="${ink}" stroke-width="1" opacity="${(0.25 + 0.75 * k / SHADES).toFixed(2)}"/>`);
     } else {
@@ -3772,14 +4288,20 @@
       out.push(`<text x="${f(X(v))}" y="${f(axY + 15)}" text-anchor="middle" font-size="10" fill="${muted}">${C.fmtNum(v)}</text>`);
     }
     out.push(`<text x="${f(x0 - 8)}" y="${f(axY + 15)}" text-anchor="end" font-size="10" fill="${muted}">time (s)</text>`);
+    const viewport = out.join(''); out.length = 0;
     // whole-session overview with the visible window
-    let ov = '';
-    for (let p = 0; p < T.n; p++) {
-      if (T.initiated[p] === false) continue;
-      const a = XO(T.start[p]), z = XO(T.stop[p]);
-      ov += `<rect x="${f(a)}" y="${f(ovTop)}" width="${f(Math.max(0.6, z - a))}" height="${ovH}" fill="${T.complete[p] === true ? worldC(T.world[p]) : muted}"/>`;
+    const prior = D.behaviorOverview;
+    let ov = prior?.trials === T && prior.width === width && prior.dark === isDark() ? prior.svg : null;
+    if (ov === null) {
+      ov = '';
+      for (let p = 0; p < T.n; p++) {
+        if (T.initiated[p] === false) continue;
+        const a = XO(T.start[p]), z = XO(T.stop[p]);
+        ov += `<rect x="${f(a)}" y="${f(ovTop)}" width="${f(Math.max(0.6, z - a))}" height="${ovH}" fill="${T.complete[p] === true ? worldC(T.world[p]) : muted}"/>`;
+      }
+      D.behaviorOverview = {trials: T, width, dark: isDark(), svg: ov};
     }
-    out.push(`<g opacity="${isDark() ? 0.55 : 0.4}">${ov}</g>`);
+    const overview = `<g opacity="${isDark() ? 0.55 : 0.4}">${ov}</g>`;
     if (yoke) {
       const a = XO(T.start[yoke.first]), z = XO(T.stop[yoke.last]);
       out.push(`<rect x="${f(a)}" y="${f(ovTop + ovH + 2)}" width="${f(Math.max(2, z - a))}" height="2.5" rx="1" fill="${figVar('--accent')}"/>`);
@@ -3788,8 +4310,8 @@
     out.push(`<rect x="${f(va)}" y="${f(ovTop - 2)}" width="${f(Math.max(3, vz - va))}" height="${ovH + 4}" rx="2" fill="${figVar('--accent')}" fill-opacity="0.12" stroke="${figVar('--accent')}" stroke-width="1.5"/>`);
     out.push(`<text x="${f(x0 - 8)}" y="${f(ovTop + ovH / 2 + 3.5)}" text-anchor="end" font-size="10" fill="${muted}">session</text>`);
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${Math.ceil(height)}" viewBox="0 0 ${width} ${Math.ceil(height)}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif">` +
-      out.join('') + '<g id="btPinLayer" pointer-events="none"></g><g id="btHover" pointer-events="none"></g></svg>';
-    return {svg, layout: {width, height, x0, x1, plotW, labH, rowH, eTop, eBot, sTop, sBot, axY, ovTop, ovH, yPred, yPrey, sq, view: V, X, XO, s0, s1, glyphs, ticks, T: Tab}};
+      `<g id="btViewport">${viewport}</g>${overview}<g id="btOverviewView">${out.join('')}</g>` + '<g id="btPinLayer" pointer-events="none"></g><g id="btHover" pointer-events="none"></g></svg>';
+    return {svg, layout: {viewport, selection: out.join(''), width, height, x0, x1, plotW, labH, rowH, eTop, eBot, sTop, sBot, axY, ovTop, ovH, yPred, yPrey, sq, view: V, X, XO, s0, s1, glyphs, ticks, T: Tab}};
   }
 
   /** What is under a point of the timeline. */
@@ -4112,12 +4634,12 @@
         const id = Number(t.dataset.ru), set = new Set(S.roster);
         set.has(id) ? set.delete(id) : set.add(id);
         S.roster = [...set].sort((a, b) => a - b);
-        t.classList.toggle('on', set.has(id)); rosterLive(); rosterChanged(450); return;
+        t.classList.toggle('on', set.has(id)); rosterLive(); rosterChanged(120); return;
       }
       if (t.dataset.rq) { const q = t.dataset.rq; RF.q = RF.q.includes(q) ? RF.q.filter(x => x !== q) : [...RF.q, q]; t.classList.toggle('on'); fillRosterItems(); return; }
       if (t.dataset.ra) { const a = t.dataset.ra; RF.a = RF.a.includes(a) ? RF.a.filter(x => x !== a) : [...RF.a, a]; t.classList.toggle('on'); fillRosterItems(); return; }
-      if (t.hasAttribute('data-rall')) { S.roster = [...new Set([...S.roster, ...rosterShown().map(u => u.id)])].sort((a, b) => a - b); fillRosterItems(); rosterChanged(300); return; }
-      if (t.hasAttribute('data-rnone')) { const drop = new Set(rosterShown().map(u => u.id)); S.roster = S.roster.filter(id => !drop.has(id)); fillRosterItems(); rosterChanged(300); return; }
+      if (t.hasAttribute('data-rall')) { S.roster = [...new Set([...S.roster, ...rosterShown().map(u => u.id)])].sort((a, b) => a - b); fillRosterItems(); rosterChanged(120); return; }
+      if (t.hasAttribute('data-rnone')) { const drop = new Set(rosterShown().map(u => u.id)); S.roster = S.roster.filter(id => !drop.has(id)); fillRosterItems(); rosterChanged(120); return; }
       if (t.hasAttribute('data-fitall')) { S.fitGroups = null; openFitGroups(); changed(); return; }
       if (t.hasAttribute('data-fitgroup')) {
         const all = buildPopModel().grouping.groups.map(g => g.key);
@@ -4146,12 +4668,16 @@
       if (t.dataset.mdel) { S.markers = S.markers.filter(m => m.id !== t.dataset.mdel); if (S.sort === `marker:${t.dataset.mdel}`) S.sort = 'session'; closePop(); renderStructure(); changed(); return; }
     });
     pop.addEventListener('input', e => {
-      if (e.target.id === 'unitSearch') fillUnitItems(e.target.value);
-      if (e.target.id === 'rosterSearch') { RF.text = e.target.value; fillRosterItems(); }
+      if (['unitSearch', 'rosterSearch'].includes(e.target.id)) {
+        if (searchFrame !== null) cancelAnimationFrame(searchFrame);
+        const el = e.target;
+        searchFrame = requestAnimationFrame(() => { searchFrame = null; if (el.isConnected) fillSearch(el); });
+      }
       if (e.target.id === 'alignSearch') fillAlignItems(e.target.value);
     });
     pop.addEventListener('keydown', e => {
       if (e.key !== 'Enter' || !['unitSearch', 'alignSearch'].includes(e.target.id)) return;
+      if (e.target.id === 'unitSearch' && searchFrame !== null) { cancelAnimationFrame(searchFrame); searchFrame = null; fillSearch(e.target); }
       const first = pop.querySelector(e.target.id === 'unitSearch' ? '[data-unit]' : '[data-align]');
       if (first) first.click();
     });
@@ -4191,7 +4717,11 @@
     $('qbins').addEventListener('change', e => { S.qbins = Number(e.target.value); regroup(); });
     $('groupPresets').addEventListener('click', e => { const b = e.target.closest('[data-gp]'); if (!b) return; const [a, c] = b.dataset.gp.split('|'); S.color = a; S.style = c || null; regroup(); });
     $('sortBy').addEventListener('change', e => { S.sort = e.target.value; changed(); });
-    $('heatSort').addEventListener('change', e => { S.nsort = e.target.value; changed(); });
+    function heatDisplayChanged() {
+      if (!popFitIsCurrent()) { changed(); return; }
+      saveState(); rerenderPopFigure(); checkFinding(); publishState();
+    }
+    $('heatSort').addEventListener('change', e => { S.nsort = e.target.value; heatDisplayChanged(); });
     $('modes').addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); });
     $('rosterBtn').addEventListener('click', e => D.units.length && openRosterPicker(e.currentTarget));
     $('chooseNeurons').addEventListener('click', e => D.units.length && openRosterPicker(e.currentTarget));
@@ -4326,13 +4856,17 @@
     $('winHiN').addEventListener('change', e => { const v = typed(e); if (Number.isFinite(v) && v > S.win[0] && v <= 10) { S.win[1] = v; winChanged(); } else syncControls(); });
     $('cwLoN').addEventListener('change', e => { const v = typed(e); if (Number.isFinite(v) && v < S.cw[1]) S.cw[0] = v; changed(); });
     $('cwHiN').addEventListener('change', e => { const v = typed(e); if (Number.isFinite(v) && v > S.cw[0]) S.cw[1] = v; changed(); });
-    $('bin').addEventListener('input', e => { S.bin = Number(e.target.value) / 1000; changed(); });
-    $('sigma').addEventListener('input', e => { S.sigma = Number(e.target.value) / 1000; changed(); });
+    $('bin').addEventListener('input', e => {
+      S.bin = Number(e.target.value) / 1000; $('binOut').textContent = `${e.target.value} ms`; saveState(); schedule();
+    });
+    $('sigma').addEventListener('input', e => {
+      S.sigma = Number(e.target.value) / 1000; $('sigmaOut').textContent = S.sigma ? `${e.target.value} ms` : 'off'; saveState(); schedule();
+    });
     // The divider above the behavior timeline: drag to set the raster height, double-click
     // (two presses within 400 ms, as the population divider) to fit the window again.
     let rsplit = null, rsplitDown = 0;
     const bs = $('btSplit');
-    const setFit = () => { S.rasterFit = true; D.fitRasterH = null; D.fitPasses = 0; changed(); };
+    const setFit = () => { S.rasterFit = true; D.fitRasterH = null; changed(); };
     bs.addEventListener('pointerdown', evt => {
       const now = performance.now();
       if (now - rsplitDown < 400) { rsplitDown = 0; rsplit = null; setFit(); evt.preventDefault(); return; }
@@ -4366,7 +4900,10 @@
       const b = e.target.closest('button'); if (!b) return;
       const key = seg.dataset.key;
       S[key] = b.dataset.v;
-      changed({data: key === 'policy', structure: key === 'method'});
+      if (key === 'heatNorm') {
+        seg.querySelectorAll('button').forEach(option => option.classList.toggle('on', option === b));
+        heatDisplayChanged();
+      } else changed({data: key === 'policy', structure: key === 'method'});
     }));
     $('resetDisplay').addEventListener('click', () => { Object.assign(S, clone(DISPLAY_DEFAULTS)); changed({data: true}); });
     $('empty').addEventListener('click', e => {
@@ -4392,7 +4929,7 @@
     bindFigure();
     bindBehavior();
     let stageWidth;
-    new ResizeObserver(([entry]) => {
+    if (typeof ResizeObserver === 'function') new ResizeObserver(([entry]) => {
       const width = entry.contentRect.width;
       if (stageWidth !== undefined && width !== stageWidth) schedule();
       stageWidth = width;
@@ -4405,6 +4942,7 @@
     const pref = localStorage.getItem('eg-theme') || 'auto';
     const dark = pref === 'dark' || (pref === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    figureColors = null;
     if (D.model) { renderQuickFilters(D.model); renderMarkers(); }
     if (D.summary) schedule();
   }

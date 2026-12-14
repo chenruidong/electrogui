@@ -551,6 +551,97 @@ class ExplorerServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/classic/app.js", body)
 
+    def test_train_raster_http_representation_and_format_validation(self):
+        port = self.serve()
+        args = f"?session={self.sid}&alignment=object_outcome&unit=1&policy=all_complete&lo=-1&hi=1"
+        path = "/api/explorer/raster" + args
+        status, headers, data = self.request(port, path + "&format=train", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/octet-stream")
+        self.assertEqual(headers["Content-Encoding"], "gzip")
+        packet = gzip.decompress(data)
+        status, headers, data = self.request(port, path + "&format=train")
+        self.assertEqual(status, 200)
+        self.assertNotIn("Content-Encoding", headers)
+        self.assertEqual(data, packet)
+        expected = explorer.unit_raster(self.app._loaded(self.sid), "object_outcome", 1, "all_complete", -1., 1., train=True)
+        self.assertEqual(packet, expected)
+        status, headers, data = self.request(port, path)
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("application/json"))
+        self.assertEqual(json.loads(data), self.app.explore("raster", parse_qs(args[1:])))
+        for suffix in ("&format=other", "&format=", "&format", "&format=train&format=other",
+                       "&format=train&format=train", "&format=train&format="):
+            status, _, data = self.request(port, path + suffix)
+            self.assertEqual(status, 400, suffix)
+            self.assertIn("format", json.loads(data)["error"])
+        status, _, _ = self.request(port, "/api/explorer/open" + args + "&format=train")
+        self.assertEqual(status, 400)
+        status, _, data = self.request(port, "/api/explorer/open" + args)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["raster"], self.app.explore("raster", parse_qs(args[1:])))
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_core_js_decode_unit_view_matches_json_raster_and_spiketrain(self):
+        loaded = self.app._loaded(self.sid)
+        pkt = explorer.unit_raster(loaded, "object_outcome", 1, "all_complete", -1.0, 1.0, train=True)
+        expected_raster = explorer.unit_raster(loaded, "object_outcome", 1, "all_complete", -1.0, 1.0)
+        expected_train = explorer.spike_train(loaded, 1)
+        script = """
+const fs = require('fs');
+const C = require(process.argv[1]);
+const buf = fs.readFileSync(0);
+const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+const {raster, train} = C.decodeUnitView(ab);
+process.stdout.write(JSON.stringify({
+  n: raster.n, span: raster.span, status: raster.status,
+  spikes: raster.spikesT.map(a => Array.from(a)),
+  train: Array.from(train),
+}));
+"""
+        done = subprocess.run(["node", "-e", script, str(CORE_JS)], input=pkt, capture_output=True, timeout=60, check=True)
+        got = json.loads(done.stdout)
+        self.assertEqual(got["n"], expected_raster["n"])
+        self.assertEqual(got["span"], expected_raster["span"])
+        self.assertEqual(got["status"], expected_raster["status"])
+        self.assertEqual(len(got["spikes"]), len(expected_raster["spikes"]))
+        for a, b in zip(got["spikes"], expected_raster["spikes"]):
+            np.testing.assert_allclose(a, b, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(got["train"], np.cumsum(expected_train["dt"]) * expected_train["tick_s"], atol=1e-12, rtol=0)
+
+    def test_restarted_http_open_prefetches_packed_and_json_followups_from_disk(self):
+        self.app.warm_default(self.sid)
+        store = self.app.store
+        self.app.close()
+        self.app = Application(SessionStore([], store.session_files, store.cache_dir))
+        port = self.serve()
+        query = f"?session={self.sid}&alignment=object_outcome&policy=verified_stable&lo=-3&hi=2.5"
+        started, resume, finished = threading.Event(), threading.Event(), threading.Event()
+        read = self.app._read_followups
+
+        def delayed(*args):
+            started.set()
+            if resume.wait(timeout=5):
+                read(*args)
+                finished.set()
+
+        with mock.patch.object(self.app.store, "get", side_effect=AssertionError("unexpected NWB load")), \
+                mock.patch.object(self.app, "_read_followups", side_effect=delayed):
+            try:
+                status, _, data = self.request(port, "/api/explorer/open" + query)
+                self.assertEqual(status, 200)
+                unit = json.loads(data)["raster"]["unit"]["id"]
+                self.assertTrue(started.wait(5))
+            finally:
+                resume.set()
+            self.assertTrue(finished.wait(5))
+            with mock.patch.object(self.app.response_cache, "read", side_effect=AssertionError("unexpected disk read")):
+                for route in ("behavior", "spiketrain", "table", "raster"):
+                    url = "/api/explorer/" + route + query + f"&unit={unit}"
+                    if route == "raster":
+                        url += "&format=train"
+                    self.assertEqual(self.request(port, url)[0], 200)
+
     def test_warmup_and_navigation_share_an_inflight_open_without_disk(self):
         self.app.response_cache.enabled = False
         building, joined = threading.Event(), threading.Event()
