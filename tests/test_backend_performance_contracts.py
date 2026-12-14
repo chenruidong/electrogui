@@ -305,3 +305,59 @@ class CacheContracts(unittest.TestCase):
             os.utime(sub, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             with self.assertRaisesRegex(ValueError, "code changed"):
                 cache.check_code()
+
+    def test_warm_all_warms_every_session_survives_errors_and_stops_on_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_synthetic_session_file(root)
+            sid = path.name.removesuffix("_session.nwb")
+            app = server.Application(SessionStore([], [path], root / "cache"))
+            self.addCleanup(app.close)
+            self.assertGreaterEqual(ExplorerCache.limit, 512 * 1024 * 1024)
+            self.assertGreaterEqual(app.response_limit, 128 * 1024 * 1024)
+
+            # An error on one session must not block warming subsequent sessions.
+            app.warm_all(["missing_session_id", sid])
+            query = {k: [v] for k, v in server.default_open_params(sid).items()}
+            with mock.patch.object(app.store, "get", side_effect=AssertionError("unexpected NWB load")):
+                body = app.explorer_response("open", query)
+            self.assertTrue(len(body) > 0)
+
+            # Closing stops warm_all before touching further sessions.
+            app.close()
+            with mock.patch.object(app, "warm_default", side_effect=AssertionError("should not warm after close")):
+                app.warm_all([sid])
+
+    def test_columnar_explorer_matches_materialized_rows_exactly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_synthetic_session_file(root)
+            sid = path.name.removesuffix("_session.nwb")
+            col_loaded = SessionStore([], [path], root / "cache").get(sid)
+            mat_loaded = SessionStore([], [path], root / "cache").get(sid)
+            # Force materialized plain list[dict] on mat_loaded for exact comparison.
+            mat_loaded.rows = [dict(r) for r in mat_loaded.rows]
+            self.assertEqual(explorer.session_summary(col_loaded), explorer.session_summary(mat_loaded))
+            self.assertEqual(explorer.alignment_table(col_loaded, "object_outcome"),
+                             explorer.alignment_table(mat_loaded, "object_outcome"))
+            self.assertEqual(explorer.behavior_timeline(col_loaded), explorer.behavior_timeline(mat_loaded))
+            self.assertEqual(explorer.event_times(col_loaded, "object_outcome"),
+                             explorer.event_times(mat_loaded, "object_outcome"))
+            self.assertEqual(explorer.unit_raster(col_loaded, "object_outcome", 1, "all_complete", -1.0, 1.0),
+                             explorer.unit_raster(mat_loaded, "object_outcome", 1, "all_complete", -1.0, 1.0))
+
+    def test_cli_store_options_handles_old_and_new_session_store(self):
+        from argparse import Namespace
+        from electro_gui import cli
+
+        class OldStore:
+            def __init__(self, roots=(), session_files=(), cache_dir=None): pass
+
+        class NewStore:
+            def __init__(self, roots=(), session_files=(), cache_dir=None, labels_dir=None, *, max_loaded=16): pass
+
+        args = Namespace(labels_dir="/tmp/labels", max_loaded_sessions=12)
+        self.assertEqual(cli._store_options(OldStore, args), {})
+        self.assertEqual(cli._store_options(NewStore, args), {"labels_dir": Path("/tmp/labels"), "max_loaded": 12})
+        args_unlimited = Namespace(labels_dir="/tmp/labels", max_loaded_sessions=0)
+        self.assertEqual(cli._store_options(NewStore, args_unlimited), {"labels_dir": Path("/tmp/labels"), "max_loaded": None})

@@ -81,8 +81,23 @@ def _event_index(loaded):
     return cache["event_index"]
 
 
+def _event_counts_columnar(loaded):
+    """Candidate counts and recorded event names directly from a columnar RowTable."""
+    cache = explorer_cache(loaded)
+    if "columnar_event_counts" not in cache:
+        complete = {t["id"] for t in loaded.trials if t.get("complete") is True}
+        counts = dict(loaded.rows.event_counts(complete))
+        for name, members in UNION_ALIGNMENTS.items():
+            counts[name] = sum(counts.get(k, 0) for k in members)
+        known = frozenset(loaded.rows._event_names)
+        cache["columnar_event_counts"] = known, counts
+    return cache["columnar_event_counts"]
+
+
 def alignment_counts(loaded: Any) -> dict[str, int]:
     """Candidate rows per alignment, including the four-outcome union."""
+    if getattr(loaded.rows, "is_columnar", False):
+        return _event_counts_columnar(loaded)[1]
     return _event_index(loaded)[2]
 
 
@@ -90,6 +105,20 @@ def _occurrences(loaded, event):
     """Chronological, recording-valid rows shared by markers, tables and behavior."""
     cache = explorer_cache(loaded).setdefault("occurrences", {})
     if event not in cache:
+        if getattr(loaded.rows, "is_columnar", False):
+            target = UNION_ALIGNMENTS[event] if event in UNION_ALIGNMENTS else (event,)
+            indices = loaded.rows.valid_indices_for_events(target)
+            idx_list = indices.tolist()
+            ts = loaded.rows._t[indices].tolist()
+            trials = loaded.rows._trial[indices].tolist()
+            uids = loaded.rows.column_values("object_uid", indices)
+            records = [
+                (float(t), int(tr), None if missing(uid) else str(uid), loaded.rows[i])
+                for i, t, tr, uid in zip(idx_list, ts, trials, uids)
+            ]
+            records.sort(key=lambda entry: entry[0])  # preserve source order at ties (marker contract)
+            cache[event] = records
+            return records
         by_event, outcomes, _ = _event_index(loaded)
         if event in UNION_ALIGNMENTS:
             source = (r for r in outcomes if r["event"] in UNION_ALIGNMENTS[event])
@@ -256,15 +285,25 @@ def alignment_table(loaded: Any, alignment: str) -> dict:
     anchors = [float(r["t"]) for r in rows]
     trials = {t["id"]: t for t in loaded.trials}
     registry = {f["key"]: f for f in getattr(loaded, "fields", [])}
-    keys = set(registry)
-    for row in rows:
-        keys.update(row)
+    use_columnar = (
+        getattr(loaded.rows, "is_columnar", False)
+        and all(getattr(r, "_table", None) is loaded.rows for r in rows)
+    )
+    if use_columnar:
+        row_indices = np.asarray([r._index for r in rows], dtype=np.intp)
+        keys = set(registry) | set(loaded.rows.all_keys())
+    else:
+        row_indices = None
+        keys = set(registry)
+        for row in rows:
+            keys.update(row)
     columns = []
     for key in sorted(keys):
         info = registry.get(key, {})
         if key in _SKIP or info.get("alias_of") or info.get("availability") == "unavailable":
             continue
-        column = _column(key, [r.get(key) for r in rows], info, anchors)
+        values = loaded.rows.column_values(key, row_indices) if use_columnar else [r.get(key) for r in rows]
+        column = _column(key, values, info, anchors)
         if column is None:
             continue
         column.update(key=key, label=info.get("label", key), category=info.get("category", "advanced"),
@@ -467,8 +506,11 @@ def event_times(loaded: Any, event: str) -> dict:
     """All valid occurrences of one recorded event (or the outcome union)."""
     cache = explorer_cache(loaded).setdefault("events", {})
     if event not in cache:
-        by_event, _, _ = _event_index(loaded)
-        if event not in UNION_ALIGNMENTS and (event not in by_event or event in HIDDEN_EVENTS):
+        if getattr(loaded.rows, "is_columnar", False):
+            known = _event_counts_columnar(loaded)[0]
+        else:
+            known = _event_index(loaded)[0]
+        if event not in UNION_ALIGNMENTS and (event not in known or event in HIDDEN_EVENTS):
             raise KeyError(f"Unknown event: {event}")
         records = _occurrences(loaded, event)
         cache[event] = {"event": event, "n": len(records), "trial": [int(r[1]) for r in records],
@@ -528,12 +570,15 @@ def session_summary(loaded: Any) -> dict:
     """What the explorer needs to populate its pickers."""
     cache = explorer_cache(loaded)
     if "summary" not in cache:
-        by_event, _, counts = _event_index(loaded)
+        if getattr(loaded.rows, "is_columnar", False):
+            known, counts = _event_counts_columnar(loaded)
+        else:
+            known, _, counts = _event_index(loaded)
         meta = loaded.metadata()
         cache["summary"] = {"session_id": loaded.session_id, "source": meta["source"], "duration_s": meta["duration_s"],
                             "counts": meta["counts"], "notices": meta.get("notices", []), "units": meta["units"],
                             "alignments": [{"key": a, "n": int(counts.get(a, 0))} for a in loaded.alignments],
-                            "events": sorted(name for name in by_event if name and name not in HIDDEN_EVENTS)}
+                            "events": sorted(name for name in known if name and name not in HIDDEN_EVENTS)}
     return cache["summary"]
 
 

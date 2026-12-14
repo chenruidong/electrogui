@@ -56,6 +56,8 @@ def add_arguments(parser):
                              "(default: http://127.0.0.1:8790, then http://127.0.0.1:8797).")
     parser.add_argument("--unit-notes-dir", help="Read-only Result Viewer notebooks folder "
                         "(default: $RESULT_VIEWER_DATA/notes or <Dropbox>/projects/result-viewer/data/notes).")
+    parser.add_argument("--max-loaded-sessions", type=int, default=16,
+                        help="Maximum number of assembled sessions kept loaded in RAM (0 = unlimited; default: %(default)s).")
     parser.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser.")
     return parser
 
@@ -97,6 +99,16 @@ def _labels_option(store_class, args):
     return {}
 
 
+def _store_options(store_class, args):
+    """Optional SessionStore keyword arguments supported by this imitation_phys."""
+    params = inspect.signature(store_class.__init__).parameters
+    options = _labels_option(store_class, args)
+    if "max_loaded" in params and getattr(args, "max_loaded_sessions", None) is not None:
+        limit = int(args.max_loaded_sessions)
+        options["max_loaded"] = None if limit <= 0 else limit
+    return options
+
+
 def run(args):
     # A restart keeps the port (even one --port 0 chose) and the token (even a
     # random one), so open pages and phones reconnect, and opens no browser.
@@ -113,7 +125,7 @@ def run(args):
     from .server import Application, Tailnet, attach_access_log, make_server
     roots = args.data_root if args.data_root is not None else DEFAULT_ROOTS
     store = SessionStore(roots=roots, session_files=args.session_file or [], cache_dir=cache_dir,
-                         **_labels_option(SessionStore, args))
+                         **_store_options(SessionStore, args))
     finder = ResultViewerFinder(args.result_viewer_url,
                                 args.apps_dashboard_url if args.apps_dashboard_url is not None else DASHBOARD_URLS)
     notes = Path(args.unit_notes_dir).expanduser() if args.unit_notes_dir is not None else unit_notes_dir()
@@ -144,12 +156,12 @@ def run(args):
             sessions = store.catalog()
             print(f"Found {len(sessions)} assembled sessions. Findings are saved in {application.findings.root}.", flush=True)
             if sessions:
-                application.warm_default(sessions[0]["id"])
+                application.warm_all([s["id"] for s in sessions])
         except Exception as exc:
             # Warm-up is optional. The next open retries the verified read.
             print(f"electro_gui: session warm-up failed: {exc}", file=sys.stderr, flush=True)
 
-    application.executor.submit(warm_catalog)
+    application.warm_executor.submit(warm_catalog)
     attach_access_log(server)  # the tailnet access log, on a registered port only (server.ACCESS_LOG_APPS)
     query = f"?token={token}" if token and not args.tailnet_origin else ""
     specific = host not in ("0.0.0.0", "::", "", "127.0.0.1", "localhost", "::1")

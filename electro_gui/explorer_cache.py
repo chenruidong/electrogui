@@ -81,8 +81,8 @@ def code_files(packages):
 
 
 class ExplorerCache:
-    limit = 64 * 1024 * 1024
-    max_entries = 512
+    limit = 512 * 1024 * 1024
+    max_entries = 2048
     raster_parameters = ("alignment", "unit", "policy", "lo", "hi")
     parameters = {
         "open": raster_parameters, "raster": (*raster_parameters, "format"), "session": (),
