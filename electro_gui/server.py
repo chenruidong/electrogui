@@ -82,9 +82,11 @@ class Application:
         self.recent_rosters = OrderedDict()
         self.response_bodies = OrderedDict()
         self.response_bytes = 0
-        self.response_limit = 32 * 1024 * 1024
+        self.response_limit = 128 * 1024 * 1024
+        self._closing = threading.Event()
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="explorer-cache")
         self.cache_slots = threading.BoundedSemaphore(2)
+        self.warm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-warm")
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-compute")
         self.preview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electro-preview")
 
@@ -238,30 +240,66 @@ class Application:
     def _loaded(self, sid, source=None):
         """Get the mutable pipeline session and bind it to the catalog and labels."""
         source = source or self.response_cache.source(self.store, sid, self.labels_dir)
-        with self.store_lock:
-            if self.loaded_sources.get(sid) != source:
-                self.store._loaded.pop(sid, None)
-            loaded = self.store.get(sid)
-            if self.response_cache.source(self.store, sid, self.labels_dir) != source:
-                self.store._loaded.pop(sid, None)
-                raise ValueError("Session source or labels changed during load. Reopen the session.")
-            self.loaded_sources[sid] = source
-            return loaded
+        with self._session_lock(sid):
+            if hasattr(self.store, "_lock"):
+                with self.store_lock:
+                    if self.loaded_sources.get(sid) != source:
+                        with self.store._lock:
+                            self.store._loaded.pop(sid, None)
+                loaded = self.store.get(sid)
+                with self.store_lock:
+                    if self.response_cache.source(self.store, sid, self.labels_dir) != source:
+                        with self.store._lock:
+                            self.store._loaded.pop(sid, None)
+                        raise ValueError("Session source or labels changed during load. Reopen the session.")
+                    self.loaded_sources[sid] = source
+                    return loaded
+            with self.store_lock:
+                if self.loaded_sources.get(sid) != source:
+                    self.store._loaded.pop(sid, None)
+                loaded = self.store.get(sid)
+                if self.response_cache.source(self.store, sid, self.labels_dir) != source:
+                    self.store._loaded.pop(sid, None)
+                    raise ValueError("Session source or labels changed during load. Reopen the session.")
+                self.loaded_sources[sid] = source
+                return loaded
 
-    def warm_default(self, sid, *, train=True):
+    def warm_default(self, sid, *, train=True, stop_event=None):
+        def stopped():
+            return self._closing.is_set() or (stop_event is not None and stop_event.is_set())
+        if stopped():
+            return
         query = {k: [v] for k, v in default_open_params(sid).items()}
         self.explorer_response("open", query)
+        if stopped():
+            return
         # Only the small summary is needed to resolve the browser's default unit.
         summary = json.loads(gzip.decompress(self.explorer_response("session", query)))
         resolved = self._open_query(summary, query)
         for endpoint in ("table", "raster", "behavior", "spiketrain", "stability"):
+            if stopped():
+                return
             self.explorer_response(endpoint, resolved)
         static = _PACKAGES["electro_gui"] / "static"
         for name in ("explorer.css", "core.js", "stats.js", "explorer.js"):
+            if stopped():
+                return
             path = static / name
             static_body(path, signature(path), True)
-        if train:
+        if train and not stopped():
             self.explorer_response("raster", {**resolved, "format": ["train"]})
+
+    def warm_all(self, sids, *, train=True):
+        """Warm every session's default first-view responses in order, stopping on close."""
+        for sid in sids:
+            if self._closing.is_set():
+                return
+            try:
+                self.warm_default(sid, train=train, stop_event=self._closing)
+            except Exception as exc:
+                if self._closing.is_set():
+                    return
+                print(f"electro_gui: session warm-up failed for {sid}: {exc}", file=sys.stderr, flush=True)
 
     def explorer_response(self, what, query, *, defer_write=False):
         """Cached HTTP representation. Hits never acquire the mutable session-store lock."""
@@ -304,7 +342,7 @@ class Application:
             if body.reusable and len(body) <= 8 * 1024 * 1024:
                 with self.lock:
                     self.recent_opens[key] = body
-                    while len(self.recent_opens) > 2:
+                    while len(self.recent_opens) > 16:
                         self.recent_opens.popitem(last=False)
             future.set_result(body)
             return body
@@ -329,7 +367,7 @@ class Application:
             previous = self.response_bodies.pop(key, None)
             self.response_bytes += len(body) - (len(previous) if previous is not None else 0)
             self.response_bodies[key] = body
-            while self.response_bytes > self.response_limit or len(self.response_bodies) > 512:
+            while self.response_bytes > self.response_limit or len(self.response_bodies) > 1024:
                 self.response_bytes -= len(self.response_bodies.popitem(last=False)[1])
 
     def _read_body(self, key):
@@ -460,7 +498,7 @@ class Application:
         with self.lock:
             self.recent_rosters[key] = units
             self.recent_rosters.move_to_end(key)
-            while len(self.recent_rosters) > 2:
+            while len(self.recent_rosters) > 16:
                 self.recent_rosters.popitem(last=False)
 
     @staticmethod
@@ -624,6 +662,8 @@ class Application:
             raise KeyError(job_id)
 
     def close(self):
+        self._closing.set()
+        self.warm_executor.shutdown(wait=True, cancel_futures=True)
         self.writer.shutdown(wait=True)
         self.executor.shutdown(wait=True, cancel_futures=True)
         self.preview_executor.shutdown(wait=True, cancel_futures=True)
