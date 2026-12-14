@@ -185,7 +185,7 @@ class CacheContracts(unittest.TestCase):
             sid = path.name.removesuffix("_session.nwb")
             labels = root / "labels"
             labels.mkdir()
-            app = server.Application(SessionStore([], [path], root / "cache"), labels_dir=labels)
+            app = server.Application(SessionStore([], [path], root / "cache", labels_dir=labels), labels_dir=labels)
             self.addCleanup(app.close)
             query = {k: [v] for k, v in server.default_open_params(sid).items()}
             query.update(unit=["1"], format=["train"])
@@ -226,7 +226,7 @@ class CacheContracts(unittest.TestCase):
             sid = path.name.removesuffix("_session.nwb")
             labels = root / "labels"
             labels.mkdir()
-            app = server.Application(SessionStore([], [path], root / "cache"), labels_dir=labels)
+            app = server.Application(SessionStore([], [path], root / "cache", labels_dir=labels), labels_dir=labels)
             self.addCleanup(app.close)
             req = {"session_id": sid, "probe_times": [0.]}
             with mock.patch.object(explorer, "population_probe", return_value={"points": []}) as compute:
